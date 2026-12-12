@@ -91,7 +91,28 @@ bool parseNoteName (const juce::String& text, int& midi)
 // ---------------------------------------------------------------- sheet ----
 bool Sheet::isDefault() const
 {
-    return notes.empty() && analysis == Analysis() && tempo == Tempo() && display == Display();
+    const bool plainParts = parts.empty() || (parts.size() == 1 && parts[0] == Part());
+    return notes.empty() && tempo == Tempo() && info.empty() && plainParts;
+}
+
+void Sheet::ensureParts (int n)
+{
+    if ((int) parts.size() < std::max (1, n)) parts.resize ((size_t) std::max (1, n));
+}
+
+std::vector<int> Sheet::partsInUse() const
+{
+    std::set<int> used;
+    for (const auto& n : notes) used.insert (std::max (0, n.part));
+    if (used.empty()) used.insert (0);
+    return { used.begin(), used.end() };
+}
+
+juce::String Sheet::partLabel (int part) const
+{
+    if (part >= 0 && part < (int) parts.size() && parts[(size_t) part].name.trim().isNotEmpty())
+        return parts[(size_t) part].name.trim();
+    return partsInUse().size() > 1 ? "Track " + juce::String (part + 1) : juce::String();
 }
 
 const Note* Sheet::find (int id) const
@@ -155,20 +176,15 @@ juce::var Sheet::toVar() const
     root->setProperty ("version", 1);
     juce::Array<juce::var> ns;
     for (const auto& n : notes)
-        ns.add (juce::Array<juce::var> { n.id, n.start, n.end, n.midi, n.hz, (double) n.levelDb });
+    {
+        juce::Array<juce::var> a { n.id, n.start, n.end, n.midi, n.hz, (double) n.levelDb };
+        if (n.part != 0) a.add (n.part);   // older readers take the first six
+        ns.add (a);
+    }
     root->setProperty ("notes", ns);
     root->setProperty ("nextId", nextId);
-
-    auto* an = new juce::DynamicObject();
-    an->setProperty ("autoRange", analysis.autoRange);
-    an->setProperty ("fMin", analysis.fMin);
-    an->setProperty ("fMax", analysis.fMax);
-    an->setProperty ("fftSize", analysis.fftSize);
-    an->setProperty ("maxNotes", analysis.maxNotes);
-    an->setProperty ("thresholdDb", analysis.thresholdDb);
-    an->setProperty ("minNoteMs", analysis.minNoteMs);
-    an->setProperty ("roundTo", analysis.roundTo);
-    root->setProperty ("analysis", juce::var (an));
+    const auto settings = settingsToVar (analysis, display);
+    root->setProperty ("analysis", settings["analysis"]);
 
     auto* tp = new juce::DynamicObject();
     tp->setProperty ("bpm", tempo.bpm);
@@ -181,16 +197,93 @@ juce::var Sheet::toVar() const
     tp->setProperty ("anchors", anchors);
     root->setProperty ("tempo", juce::var (tp));
 
+    root->setProperty ("display", settings["display"]);
+
+    if (! info.empty())
+    {
+        auto* io = new juce::DynamicObject();
+        io->setProperty ("title", info.title);
+        io->setProperty ("artist", info.artist);
+        io->setProperty ("text", info.text);
+        root->setProperty ("info", juce::var (io));
+    }
+    juce::Array<juce::var> ps;
+    for (const auto& p : parts)
+    {
+        auto* po = new juce::DynamicObject();
+        po->setProperty ("name", p.name);
+        po->setProperty ("program", p.program);
+        po->setProperty ("channel", p.channel);
+        ps.add (juce::var (po));
+    }
+    root->setProperty ("parts", ps);
+    return juce::var (root);
+}
+
+juce::var settingsToVar (const Analysis& analysis, const Display& display)
+{
+    auto* an = new juce::DynamicObject();
+    an->setProperty ("autoRange", analysis.autoRange);
+    an->setProperty ("fMin", analysis.fMin);
+    an->setProperty ("fMax", analysis.fMax);
+    an->setProperty ("fftSize", analysis.fftSize);
+    an->setProperty ("maxNotes", analysis.maxNotes);
+    an->setProperty ("thresholdDb", analysis.thresholdDb);
+    an->setProperty ("minNoteMs", analysis.minNoteMs);
+    an->setProperty ("roundTo", analysis.roundTo);
+    an->setProperty ("multiTrack", analysis.multiTrack);
+
     auto* dp = new juce::DynamicObject();
     dp->setProperty ("transpose", display.transpose);
     dp->setProperty ("clef", display.clef == Clef::treble ? "treble"
                            : display.clef == Clef::bass   ? "bass"
                            : display.clef == Clef::grand  ? "grand" : "auto");
     dp->setProperty ("spelling", display.spelling == Spelling::flats ? "flats" : "sharps");
-    dp->setProperty ("showTrack", display.showTrack);
-    dp->setProperty ("showOverlay", display.showOverlay);
+
+    auto* root = new juce::DynamicObject();
+    root->setProperty ("analysis", juce::var (an));
     root->setProperty ("display", juce::var (dp));
     return juce::var (root);
+}
+
+void settingsFromVar (const juce::var& v, Analysis& out, Display& disp)
+{
+    auto num = [] (const juce::var& o, const char* key, double def)
+    {
+        const auto x = o.getProperty (key, def);
+        const double d = (double) x;
+        return std::isfinite (d) ? d : def;
+    };
+    const auto an = v["analysis"];
+    if (an.isObject())
+    {
+        const Analysis d = out;
+        out.autoRange = (bool) an.getProperty ("autoRange", d.autoRange);
+        out.fMin = std::max (1.0, num (an, "fMin", d.fMin));
+        out.fMax = std::max (out.fMin + 1.0, num (an, "fMax", d.fMax));
+        out.fftSize = std::clamp ((int) an.getProperty ("fftSize", d.fftSize), 0, 65536);
+        out.maxNotes = std::clamp ((int) an.getProperty ("maxNotes", d.maxNotes), 1, 8);
+        out.thresholdDb = num (an, "thresholdDb", d.thresholdDb);
+        out.minNoteMs = std::max (0.0, num (an, "minNoteMs", d.minNoteMs));
+        out.roundTo = (int) an.getProperty ("roundTo", d.roundTo);
+        out.multiTrack = (bool) an.getProperty ("multiTrack", d.multiTrack);
+    }
+    const auto dp = v["display"];
+    if (dp.isObject())
+    {
+        disp.transpose = std::clamp ((int) dp.getProperty ("transpose", disp.transpose), -48, 48);
+        const auto clef = dp.getProperty ("clef", "auto").toString();
+        disp.clef = clef == "treble" ? Clef::treble : clef == "bass" ? Clef::bass
+                  : clef == "grand" ? Clef::grand : Clef::automatic;
+        disp.spelling = dp.getProperty ("spelling", "sharps").toString() == "flats" ? Spelling::flats
+                                                                                  : Spelling::sharps;
+    }
+}
+
+juce::String instrumentName (int program)
+{
+    const char* n = juce::MidiMessage::getGMInstrumentName (std::clamp (program, 0, 127));
+    return n != nullptr ? juce::String (n) : juce::String();
 }
 
 bool Sheet::fromVar (const juce::var& v, Sheet& out)
@@ -215,6 +308,7 @@ bool Sheet::fromVar (const juce::var& v, Sheet& out)
             n.midi = std::clamp ((int) (*a)[3], 0, 127);
             if (a->size() > 4) n.hz = std::max (0.0, (double) (*a)[4]);
             if (a->size() > 5) n.levelDb = (float) (double) (*a)[5];
+            if (a->size() > 6) n.part = std::clamp ((int) (*a)[6], 0, 63);
             if (! std::isfinite (n.start) || ! std::isfinite (n.end) || n.end <= n.start) continue;
             s.notes.push_back (n);
         }
@@ -230,19 +324,7 @@ bool Sheet::fromVar (const juce::var& v, Sheet& out)
     for (auto& n : s.notes)
         if (n.id == 0) n.id = s.nextId++;
 
-    const auto an = v["analysis"];
-    if (an.isObject())
-    {
-        Analysis d;
-        s.analysis.autoRange = (bool) an.getProperty ("autoRange", d.autoRange);
-        s.analysis.fMin = std::max (1.0, num (an, "fMin", d.fMin));
-        s.analysis.fMax = std::max (s.analysis.fMin + 1.0, num (an, "fMax", d.fMax));
-        s.analysis.fftSize = std::clamp ((int) an.getProperty ("fftSize", d.fftSize), 0, 65536);
-        s.analysis.maxNotes = std::clamp ((int) an.getProperty ("maxNotes", d.maxNotes), 1, 8);
-        s.analysis.thresholdDb = num (an, "thresholdDb", d.thresholdDb);
-        s.analysis.minNoteMs = std::max (0.0, num (an, "minNoteMs", d.minNoteMs));
-        s.analysis.roundTo = (int) an.getProperty ("roundTo", d.roundTo);
-    }
+    settingsFromVar (v, s.analysis, s.display);
     const auto tp = v["tempo"];
     if (tp.isObject())
     {
@@ -261,18 +343,29 @@ bool Sheet::fromVar (const juce::var& v, Sheet& out)
                 }
         std::sort (s.tempo.anchors.begin(), s.tempo.anchors.end());
     }
-    const auto dp = v["display"];
-    if (dp.isObject())
+    const auto io = v["info"];
+    if (io.isObject())
     {
-        s.display.transpose = std::clamp ((int) dp.getProperty ("transpose", 0), -48, 48);
-        const auto clef = dp.getProperty ("clef", "auto").toString();
-        s.display.clef = clef == "treble" ? Clef::treble : clef == "bass" ? Clef::bass
-                       : clef == "grand" ? Clef::grand : Clef::automatic;
-        s.display.spelling = dp.getProperty ("spelling", "sharps").toString() == "flats" ? Spelling::flats
-                                                                                       : Spelling::sharps;
-        s.display.showTrack = (bool) dp.getProperty ("showTrack", false);
-        s.display.showOverlay = (bool) dp.getProperty ("showOverlay", true);
+        s.info.title = io.getProperty ("title", {}).toString();
+        s.info.artist = io.getProperty ("artist", {}).toString();
+        s.info.text = io.getProperty ("text", {}).toString();
     }
+    if (const auto* arr = v["parts"].getArray(); arr != nullptr && ! arr->isEmpty())
+    {
+        s.parts.clear();
+        for (const auto& e : *arr)
+        {
+            if (s.parts.size() >= 64) break;
+            Part p;
+            p.name = e.getProperty ("name", {}).toString();
+            p.program = std::clamp ((int) e.getProperty ("program", 0), 0, 127);
+            p.channel = std::max (-1, (int) e.getProperty ("channel", -1));
+            s.parts.push_back (p);
+        }
+    }
+    int maxPart = 0;
+    for (const auto& n : s.notes) maxPart = std::max (maxPart, n.part);
+    s.ensureParts (maxPart + 1);
     s.sort();
     out = std::move (s);
     return true;
@@ -795,6 +888,34 @@ bool detect (const Source& src, double t0, double t1, double fMinIn, double fMax
     return true;
 }
 
+bool detectTracks (const std::vector<TrackSource>& sources, double t0, double t1, double fMin, double fMax,
+                   const Analysis& a, std::vector<Note>& out, juce::String* err,
+                   const std::function<bool (double)>& progress)
+{
+    out.clear();
+    if (sources.empty())
+    {
+        if (err != nullptr) *err = "Nothing to analyse.";
+        return false;
+    }
+    const double n = (double) sources.size();
+    for (size_t i = 0; i < sources.size(); ++i)
+    {
+        std::vector<Note> found;
+        std::function<bool (double)> sub;
+        if (progress) sub = [&progress, i, n] (double f) { return progress (((double) i + f) / n); };
+        if (! detect (sources[i].src, t0, t1, fMin, fMax, a, found, err, sub)) return false;
+        for (auto& note : found)
+        {
+            note.part = sources[i].part;
+            out.push_back (note);
+        }
+    }
+    std::stable_sort (out.begin(), out.end(), [] (const Note& x, const Note& y)
+                      { return x.start != y.start ? x.start < y.start : x.midi < y.midi; });
+    return true;
+}
+
 // ---------------------------------------------------------------- score ----
 double gridQuarters (int roundTo)
 {
@@ -852,9 +973,14 @@ Clef autoClef (const std::vector<int>& writtenMidi)
     return median >= 55 ? Clef::treble : Clef::bass;
 }
 
-Score buildScore (const Sheet& sheet, int minBars)
+namespace
+{
+/** One track's score (part < 0: every note); the bars span every track's notes. */
+Score buildScoreFor (const Sheet& sheet, int minBars, int part)
 {
     Score s;
+    s.part = std::max (0, part);
+    s.label = part >= 0 ? sheet.partLabel (part) : juce::String();
     const BarMap map (sheet.tempo);
     s.beatsPerBar = std::max (1, sheet.tempo.beatsPerBar);
     s.beatUnit = std::max (1, sheet.tempo.beatUnit);
@@ -863,7 +989,7 @@ Score buildScore (const Sheet& sheet, int minBars)
     const double g = std::min (gridQuarters (sheet.analysis.roundTo), qpb);
 
     struct Q { int id; int midi; double a, b; };
-    std::vector<Q> qs;
+    std::vector<Q> qs, all;
     std::vector<int> written;
     for (const auto& n : sheet.notes)
     {
@@ -874,6 +1000,8 @@ Score buildScore (const Sheet& sheet, int minBars)
         x.b = std::round (map.quarterAt (n.end) / g) * g;
         if (! std::isfinite (x.a) || ! std::isfinite (x.b)) continue;
         if (x.b < x.a + g - 1e-9) x.b = x.a + g;
+        all.push_back (x);
+        if (part >= 0 && std::max (0, n.part) != part) continue;
         qs.push_back (x);
         written.push_back (x.midi);
     }
@@ -882,7 +1010,7 @@ Score buildScore (const Sheet& sheet, int minBars)
     s.clef = s.grand ? Clef::treble : clef;
 
     int firstBar = 0, lastBar = std::max (0, minBars - 1);
-    for (const auto& x : qs)
+    for (const auto& x : all)
     {
         firstBar = std::min (firstBar, (int) std::floor (x.a / qpb + 1e-9));
         lastBar = std::max (lastBar, (int) std::floor ((x.b - 1e-9) / qpb));
@@ -1033,5 +1161,123 @@ Score buildScore (const Sheet& sheet, int minBars)
     for (int bi = 0; bi < numBars; ++bi)
         s.bars[(size_t) bi].events = std::move (rebuilt[(size_t) bi]);
     return s;
+}
+} // namespace
+
+Score buildScore (const Sheet& sheet, int minBars)
+{
+    return buildScoreFor (sheet, minBars, -1);
+}
+
+std::vector<Score> buildParts (const Sheet& sheet, int minBars)
+{
+    std::vector<Score> out;
+    const auto used = sheet.partsInUse();
+    if (used.size() <= 1)
+    {
+        out.push_back (buildScoreFor (sheet, minBars, -1));
+        out.back().part = used.empty() ? 0 : used.front();
+        out.back().label = sheet.partLabel (out.back().part);
+        return out;
+    }
+    for (int p : used) out.push_back (buildScoreFor (sheet, minBars, p));
+    return out;
+}
+
+// ----------------------------------------------------------------- MIDI ----
+juce::MidiFile toMidi (const Sheet& sheet)
+{
+    constexpr int kTpq = 480;
+    juce::MidiFile file;
+    file.setTicksPerQuarterNote (kTpq);
+    const BarMap map (sheet.tempo);
+    const double qpb = map.quartersPerBar();
+    const double g = std::min (gridQuarters (sheet.analysis.roundTo), qpb);
+
+    // Where the music starts: bar 1, or the bar of a note before it (a pickup).
+    int firstBar = 0, lastBar = 0;
+    for (const auto& n : sheet.notes)
+    {
+        const double a = std::round (map.quarterAt (n.start) / g) * g;
+        const double b = std::max (a + g, std::round (map.quarterAt (n.end) / g) * g);
+        if (! std::isfinite (a) || ! std::isfinite (b)) continue;
+        firstBar = std::min (firstBar, (int) std::floor (a / qpb + 1e-9));
+        lastBar = std::max (lastBar, (int) std::floor ((b - 1e-9) / qpb));
+    }
+    lastBar = std::min (lastBar, firstBar + 20000);
+    const double q0 = (double) firstBar * qpb;
+    auto tick = [q0] (double q) { return std::max (0.0, std::round ((q - q0) * kTpq)); };
+
+    // The conductor track: names, time signature, the tempo of each bar.
+    juce::MidiMessageSequence conductor;
+    const auto title = sheet.info.title.trim();
+    if (title.isNotEmpty()) conductor.addEvent (juce::MidiMessage::textMetaEvent (3, title), 0.0);
+    if (sheet.info.artist.trim().isNotEmpty())
+        conductor.addEvent (juce::MidiMessage::textMetaEvent (2, sheet.info.artist.trim()), 0.0);   // copyright: the author
+    if (sheet.info.text.trim().isNotEmpty())
+        conductor.addEvent (juce::MidiMessage::textMetaEvent (1, sheet.info.text.trim()), 0.0);
+    conductor.addEvent (juce::MidiMessage::timeSignatureMetaEvent (std::max (1, sheet.tempo.beatsPerBar),
+                                                                   std::max (1, sheet.tempo.beatUnit)), 0.0);
+    double lastUs = -1.0;
+    for (int bar = firstBar; bar <= lastBar; ++bar)
+    {
+        const double secs = map.timeOfBar (bar + 1) - map.timeOfBar (bar);
+        if (! (secs > 0.0)) continue;
+        const double us = secs / qpb * 1.0e6;
+        if (std::abs (us - lastUs) < 1.0) continue;
+        lastUs = us;
+        conductor.addEvent (juce::MidiMessage::tempoMetaEvent ((int) std::lround (std::clamp (us, 1.0, 16777215.0))),
+                            tick ((double) bar * qpb));
+    }
+    conductor.addEvent (juce::MidiMessage::endOfTrack(), tick ((double) (lastBar + 1) * qpb));
+    conductor.updateMatchedPairs();
+    file.addTrack (conductor);
+
+    const auto used = sheet.partsInUse();
+    int trackIndex = 0;
+    for (int p : used)
+    {
+        juce::MidiMessageSequence seq;
+        // 1-based for juce::MidiMessage; channel 10 is the drums'.
+        const int slot = trackIndex++ % 15;
+        const int ch = slot < 9 ? slot + 1 : slot + 2;
+        auto label = sheet.partLabel (p);
+        const int program = p < (int) sheet.parts.size() ? sheet.parts[(size_t) p].program : 0;
+        if (label.isEmpty()) label = instrumentName (program);
+        seq.addEvent (juce::MidiMessage::textMetaEvent (3, label), 0.0);
+        seq.addEvent (juce::MidiMessage::textMetaEvent (4, instrumentName (program)), 0.0);
+        seq.addEvent (juce::MidiMessage::programChange (ch, std::clamp (program, 0, 127)), 0.0);
+        double end = 0.0;
+        for (const auto& n : sheet.notes)
+        {
+            if (std::max (0, n.part) != p) continue;
+            const double a = std::round (map.quarterAt (n.start) / g) * g;
+            const double b = std::max (a + g, std::round (map.quarterAt (n.end) / g) * g);
+            if (! std::isfinite (a) || ! std::isfinite (b)) continue;
+            const int velocity = n.hz > 0.0 ? std::clamp ((int) std::lround (127.0 + 1.6 * n.levelDb), 20, 127) : 90;
+            const double ta = tick (a), tb = std::max (ta + 1.0, tick (b) - 1.0);
+            seq.addEvent (juce::MidiMessage::noteOn (ch, std::clamp (n.midi, 0, 127), (juce::uint8) velocity), ta);
+            seq.addEvent (juce::MidiMessage::noteOff (ch, std::clamp (n.midi, 0, 127)), tb);
+            end = std::max (end, tb);
+        }
+        seq.addEvent (juce::MidiMessage::endOfTrack(), std::max (end, tick ((double) (lastBar + 1) * qpb)));
+        seq.sort();
+        seq.updateMatchedPairs();
+        file.addTrack (seq);
+    }
+    return file;
+}
+
+bool writeMidi (const Sheet& sheet, const juce::File& target, juce::String* err)
+{
+    const auto file = toMidi (sheet);
+    target.deleteFile();
+    juce::FileOutputStream os (target);
+    if (! os.openedOk() || ! file.writeTo (os, 1))
+    {
+        if (err != nullptr) *err = "Could not write " + target.getFullPathName();
+        return false;
+    }
+    return true;
 }
 } // namespace sc::music

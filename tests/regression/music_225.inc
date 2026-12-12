@@ -191,7 +191,8 @@ static void testMusicModel225()
     s.display.transpose = -3;
     s.display.clef = Clef::bass;
     s.display.spelling = Spelling::flats;
-    s.display.showTrack = true;
+    s.info.artist = "Someone";
+    s.parts[0].program = 73;
     CHECK (s.notes.size() == 2 && s.notes[0].midi == 67 && s.notes[1].id == 1 && s.notes[0].id == 2, "#225: notes kept in order, ids");
     Sheet back;
     const auto json = juce::JSON::toString (s.toVar());
@@ -579,8 +580,8 @@ static void testMusicPanel225()
         // The dedicated track: shown above the views, picks notes, bar lines dragged.
         auto* track = win->musicTrackView();
         CHECK (track != nullptr && ! track->isVisible(), "#225: no track by default");
-        panel->trackToggle().setToggleState (true, juce::sendNotificationSync);
-        CHECK (sheet->display.showTrack && track->isVisible() && track->getHeight() >= 50, "#225: the track appears");
+        panel->runMenuItem (MusicSheetPanel::ViewTrack);
+        CHECK (app.musicView.track && track->isVisible() && track->getHeight() >= 50, "#225: the track appears");
         if (auto* wv = win->waveformViewComp())
         {
             const auto trackInEd = track->getBounds();
@@ -657,8 +658,10 @@ static void testMusicPanel225()
         const juce::File other = makeTempFile ("music225_b.wav");
         writeWav (other, 1, kRate, (int64_t) kRate, [] (int, int64_t, double) { return 0.0f; });
         CHECK (app.openFile (other) && app.musicSheet()->notes.empty() && app.musicSelectedNote == 0
-                   && ! app.musicOverlayShown() && ! track->isVisible(),
+                   && ! app.musicOverlayShown(),
                "#225: another file, another sheet");
+        // The #227 review: the dedicated track is the user's choice for every file.
+        CHECK (track->isVisible(), "#227: the dedicated track stays for the next file");
         win->setPanelVisible ("musicsheet", false);
         win.reset();
     }

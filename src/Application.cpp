@@ -140,6 +140,7 @@ Application::Application (const juce::File& recentStorePath)
 
     // Session settings: restore the persisted values (defaults when absent).
     loadSettings ();
+    loadMusicPrefs();   // the Music Sheet panel's View choices (the #227 review)
 
     // AI feature preferences (last model/language, auto-download toggle).
     aiAutoDownload        = recentStore->getIntValue ("ai_auto_download", 1) != 0;
@@ -742,6 +743,7 @@ void Application::activate (int index)
     }
 
     activeDocIndex = index;
+    seedMusicSheet (*d);   // a file without a sheet takes the remembered settings (the #227 review)
     selectionRow = -1;   // the restored selection spans all rows of this doc
     selection = d->selection;
     playhead = d->playhead;

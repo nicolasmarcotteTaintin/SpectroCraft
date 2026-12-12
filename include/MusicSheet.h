@@ -49,13 +49,14 @@ struct Note
     int midi = 60;         // the sounding pitch (the transpose is display only)
     double hz = 0.0;       // measured frequency; 0 = the pitch's own (a note added by hand)
     float levelDb = -20.0f;   // the fundamental's level (dBFS)
+    int part = 0;          // its track (Sheet::parts); 0 unless Multi Track found it on another channel
 
     double length() const { return end - start; }
     double frequency() const { return hz > 0.0 ? hz : midiToHz (midi); }
     bool operator== (const Note& o) const
     {
         return id == o.id && start == o.start && end == o.end && midi == o.midi && hz == o.hz
-            && levelDb == o.levelDb;
+            && levelDb == o.levelDb && part == o.part;
     }
 };
 
@@ -73,12 +74,17 @@ struct Analysis
     /** Durations on the sheet round to this note value: 2 = half, 4 =
         quarter, 8, 16, 32; 0 = Off (the finest value, a 32nd). */
     int roundTo = 16;
+    /** Multi Track (the #227 review): each channel of the file is analysed
+        on its own and becomes a track of the sheet with its own instrument
+        (its own staff, its own MIDI track). Off: the visible channels are
+        mixed into one track. */
+    bool multiTrack = false;
 
     bool operator== (const Analysis& o) const
     {
         return autoRange == o.autoRange && fMin == o.fMin && fMax == o.fMax && fftSize == o.fftSize
             && maxNotes == o.maxNotes && thresholdDb == o.thresholdDb && minNoteMs == o.minNoteMs
-            && roundTo == o.roundTo;
+            && roundTo == o.roundTo && multiTrack == o.multiTrack;
     }
 };
 
@@ -104,20 +110,41 @@ struct Tempo
 
 enum class Clef { automatic, treble, bass, grand };
 
-/** How the sheet is shown (nothing here changes the notes). */
+/** How the sheet is written (nothing here changes the notes). Whether the
+    dedicated track and the spectrogram's notes are shown, and the colour
+    themes, are the user's choice for every file (Application::musicView). */
 struct Display
 {
     int transpose = 0;             // semitones added to the written notes
     Clef clef = Clef::automatic;
     Spelling spelling = Spelling::sharps;
-    bool showTrack = false;        // the dedicated track above the data tracks
-    bool showOverlay = true;       // the notes drawn over the spectrogram
 
     bool operator== (const Display& o) const
     {
-        return transpose == o.transpose && clef == o.clef && spelling == o.spelling
-            && showTrack == o.showTrack && showOverlay == o.showOverlay;
+        return transpose == o.transpose && clef == o.clef && spelling == o.spelling;
     }
+};
+
+/** A track of the sheet (the #227 review): its description (an instrument's
+    name, written before its staff) and its MIDI instrument. */
+struct Part
+{
+    juce::String name;             // empty: "Track N" when the sheet has several tracks, else nothing
+    int program = 0;               // General MIDI instrument, 0 = Acoustic Grand Piano
+    int channel = -1;              // the file's channel Multi Track found it on; -1 = the mix
+
+    bool operator== (const Part& o) const { return name == o.name && program == o.program && channel == o.channel; }
+};
+
+/** The sheet's own texts (the #227 review), printed above the music. */
+struct Info
+{
+    juce::String title;            // empty: the file's name
+    juce::String artist;
+    juce::String text;             // free text, may hold several lines
+
+    bool operator== (const Info& o) const { return title == o.title && artist == o.artist && text == o.text; }
+    bool empty() const { return title.isEmpty() && artist.isEmpty() && text.isEmpty(); }
 };
 
 struct Sheet
@@ -126,10 +153,20 @@ struct Sheet
     Analysis analysis;
     Tempo tempo;
     Display display;
+    Info info;
+    std::vector<Part> parts { Part() };   // at least one; Note::part indexes it
     int nextId = 1;
 
-    /** Nothing worth saving: no note and every setting at its default. */
+    /** Nothing worth saving: no note, no text, no track described, the
+        tempo untouched (the settings alone are remembered for every file). */
     bool isDefault() const;
+    /** Makes parts[0 .. n-1] exist. */
+    void ensureParts (int n);
+    /** The tracks written on the sheet: those with notes (track 0 when there is none). */
+    std::vector<int> partsInUse() const;
+    /** The text written before a track's staff: its name, else "Track N" when
+        the sheet has several tracks, else nothing. */
+    juce::String partLabel (int part) const;
     const Note* find (int id) const;
     Note* find (int id);
     /** Adds a note (a new id unless it has a free one), keeps the order;
@@ -148,10 +185,30 @@ struct Sheet
     bool operator== (const Sheet& o) const
     {
         return notes == o.notes && analysis == o.analysis && tempo == o.tempo && display == o.display
-            && nextId == o.nextId;
+            && info == o.info && parts == o.parts && nextId == o.nextId;
     }
     bool operator!= (const Sheet& o) const { return ! (*this == o); }
 };
+
+/** The settings a user keeps from one file to the next (the #227 review):
+    the analysis and the display, as JSON for the app's settings store. */
+juce::var settingsToVar (const Analysis& a, const Display& d);
+/** Reads what settingsToVar wrote; missing values keep a's and d's. */
+void settingsFromVar (const juce::var& v, Analysis& a, Display& d);
+
+/** The General MIDI instrument names (0..127). */
+juce::String instrumentName (int program);
+
+/** The sheet as a Standard MIDI File (type 1, 480 ticks a quarter; the
+    #227 review): a first track with the tempo map (a tempo change where a
+    bar's length changes, so the notes keep their time), the time signature,
+    the title and the artist; then one track per track of the sheet, named,
+    with its instrument, on its own MIDI channel (the drums' channel 10
+    skipped). Notes start and last as written on the sheet (rounded to the
+    Round to value) at their sounding pitch (the Transpose is not applied);
+    the velocity follows the measured level. */
+juce::MidiFile toMidi (const Sheet& sheet);
+bool writeMidi (const Sheet& sheet, const juce::File& target, juce::String* err = nullptr);
 
 // -------------------------------------------------------------- bar map ----
 /** Time <-> bar position through a Tempo. A position is in bars (0 = start of
@@ -196,6 +253,13 @@ struct Source
     std::function<void (int64_t start, int n, float* out)> read;
 };
 
+/** One source for Detect and the track its notes go to (Multi Track: one per channel). */
+struct TrackSource
+{
+    int part = 0;
+    Source src;
+};
+
 /** The FFT size Auto picks for a lowest frequency: one bin per semitone
     there, a power of two from 2048 to 32768. */
 int autoFftSize (double sampleRate, double fMin);
@@ -211,6 +275,12 @@ int autoFftSize (double sampleRate, double fMin);
 bool detect (const Source& src, double t0, double t1, double fMin, double fMax, const Analysis& a,
              std::vector<Note>& out, juce::String* err = nullptr,
              const std::function<bool (double)>& progress = {});
+
+/** detect() on each source in turn, its notes on the source's track;
+    `progress` covers them all. */
+bool detectTracks (const std::vector<TrackSource>& sources, double t0, double t1, double fMin, double fMax,
+                   const Analysis& a, std::vector<Note>& out, juce::String* err = nullptr,
+                   const std::function<bool (double)>& progress = {});
 
 // ---------------------------------------------------------------- score ----
 /** The rounding grid in quarters (1/16 -> 0.25; Off -> a 32nd). */
@@ -246,6 +316,8 @@ struct ScoreBar
 
 struct Score
 {
+    int part = 0;               // the sheet's track it writes (Sheet::parts)
+    juce::String label;         // Sheet::partLabel
     bool grand = false;
     Clef clef = Clef::treble;   // the only staff's clef (treble or bass) when not grand
     int beatsPerBar = 4, beatUnit = 4;
@@ -260,6 +332,9 @@ struct Score
     bars cover bar 1 (or the first note's bar, if earlier) to the last note's
     bar, at least `minBars`. */
 Score buildScore (const Sheet& sheet, int minBars = 1);
+/** One score per track in use (Sheet::partsInUse), all over the same bars
+    (the #227 review's Multi Track); a single track gives buildScore's score. */
+std::vector<Score> buildParts (const Sheet& sheet, int minBars = 1);
 
 /** The clef Auto picks for these written pitches: treble or bass by their
     median, a grand staff when they spread over both. */

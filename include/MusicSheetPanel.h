@@ -5,17 +5,24 @@
  *
  *  - Settings (fold with the chevron): the frequency range (Auto, or typed),
  *    the FFT size, notes at once, threshold, shortest note, the value the
- *    durations round to; the tempo (bpm, time signature, bar 1's start,
- *    Estimate, x2 / /2, Bar Line at Playhead, Clear Bar Map); the display
- *    (Transpose, Clef, Accidentals, the dedicated Track, the notes over the
- *    Spectrogram).
+ *    durations round to, Multi Track (each channel its own track and
+ *    instrument); the tempo (bpm, time signature, bar 1's start, Estimate,
+ *    x2 / /2, Bar Line at Playhead, Clear Bar Map); the display (Transpose,
+ *    Clef, Accidentals); the sheet's Title, Artist and Text, and each track's
+ *    name and instrument. The analysis and display settings are remembered
+ *    for the next files (the #227 review).
  *  - Detect analyses the time selection (else the whole file).
+ *  - Autotune: each note's measured pitch (yellow) and its correction
+ *    (green) on the spectrogram; the green lines are redrawn with the Move
+ *    tool, then Apply shifts the audio.
+ *  - View: Dedicated Track, Spectrogram (the notes over it), the panel's and
+ *    the track's colour themes (dark by default), Reset Settings.
+ *  - Export: Print..., Save as PNG... (both white), Save as MIDI....
  *  - The sheet: a click on a note picks it (the playhead and the spectrogram
  *    go to it), a click in a bar picks the bar; a picked note is dragged up
  *    or down, moved with the arrows (Shift: an octave / its length), removed
  *    with Del; a double-click on the staff adds a note there. Its pitch,
  *    start and length can also be typed below the buttons.
- *  - Print... and Save PNG... (the sheet with the file's name and tempo).
  *
  * The notes live in the file (FileDoc::musicSheet); the model is
  * include/MusicSheet.h, the drawing include/MusicNotation.h, the actions
@@ -26,6 +33,7 @@
 #include <JuceHeader.h>
 #include "MusicNotation.h"
 #include "SplitterStyle.h"   // sc::ui::CollapseChevron
+#include "LineBreakEditor.h" // the Text field: Shift+Enter starts a line
 
 class Application;
 
@@ -43,7 +51,7 @@ public:
 
     // Right-click "Close Panel": set by MainWindow.
     std::function<void()> onCloseRequested;
-    /** Set by MainWindow: the dedicated track was shown or hidden. */
+    /** Set by MainWindow: the dedicated track was shown or hidden, or its theme changed. */
     std::function<void()> onTrackToggled;
 
     // ---- actions (the buttons, the menus, the tests) ----
@@ -66,17 +74,44 @@ public:
     void moveSelectedNote (int steps);
     /** Lengthens (shortens) the picked note by grid steps. */
     void resizeSelectedNote (int steps);
-    /** Adds a note of written pitch `writtenMidi` at `seconds`, one beat long; returns its id. */
-    int addNoteAt (double seconds, int writtenMidi);
+    /** Adds a note of written pitch `writtenMidi` at `seconds` on track
+        `part`, one beat long; returns its id. */
+    int addNoteAt (double seconds, int writtenMidi, int part = 0);
 
     bool savePng (const juce::File& target, juce::String* err = nullptr);
     void savePngWithDialog();
+    bool saveMidi (const juce::File& target, juce::String* err = nullptr);
+    void saveMidiWithDialog();
     /** The pages Print... sends (A4 at 150 dpi). */
     std::vector<juce::Image> printPages() const;
     void print();
-    /** The page's title and subtitle (file name; tempo, time, transpose). */
+    /** The page's title (the sheet's Title, else the file's name) and
+        subtitle (tempo, time, transpose); the header with the artist and
+        the text. */
     juce::String pageTitle() const;
     juce::String pageSubtitle() const;
+    sc::music::draw::Header pageHeader() const;
+
+    // ---- the #227 review ----
+    /** The View button's menu (Dedicated Track, Spectrogram, themes, Reset
+        Settings) and the Export button's (Print..., Save as PNG..., Save as
+        MIDI...); built here so the tests can read them. */
+    juce::PopupMenu viewMenu();
+    juce::PopupMenu exportMenu();
+    enum MenuIds
+    {
+        ViewTrack = 1, ViewOverlay, ViewPanelDark, ViewPanelLight, ViewTrackDark, ViewTrackLight, ViewReset,
+        ExportPrint = 20, ExportPng, ExportMidi
+    };
+    /** Runs a View or Export menu item. */
+    void runMenuItem (int id);
+    /** Autotune: shows the lines (true when there were notes to measure),
+        applies them, or hides them. */
+    bool startAutotune();
+    void applyAutotune();
+    void cancelAutotune();
+    /** The Autotune row (Apply, Reset Lines, Keep Vibrato, Cancel) is shown. */
+    bool autotuneRowShown() const { return applyTuneBtn.isVisible(); }
 
     /** Applies the text fields, as Return / leaving them does. */
     void commitEdits();
@@ -104,8 +139,17 @@ public:
     juce::ComboBox& transposeCombo() { return transposeCmb; }
     juce::ComboBox& clefCombo() { return clefCmb; }
     juce::ComboBox& spellingCombo() { return spellingCmb; }
-    juce::ToggleButton& trackToggle() { return trackTgl; }
-    juce::ToggleButton& overlayToggle() { return overlayTgl; }
+    juce::ToggleButton& multiTrackToggle() { return multiTrackTgl; }
+    juce::TextEditor& titleEditor() { return titleEd; }
+    juce::TextEditor& artistEditor() { return artistEd; }
+    juce::TextEditor& textEditor() { return textEd; }
+    juce::ComboBox& partCombo() { return partCmb; }
+    juce::TextEditor& partNameEditor() { return partNameEd; }
+    juce::ComboBox& instrumentCombo() { return instrumentCmb; }
+    juce::TextButton& viewButton() { return viewBtn; }
+    juce::TextButton& exportButton() { return exportBtn; }
+    juce::TextButton& autotuneButton() { return autotuneBtn; }
+    juce::ToggleButton& vibratoToggle() { return vibratoTgl; }
     juce::TextEditor& noteEditor() { return noteEd; }
     juce::TextEditor& startEditor() { return startEd; }
     juce::TextEditor& lengthEditor() { return lengthEd; }
@@ -121,6 +165,9 @@ private:
     void showStatus (const juce::String& text, bool error = false);
     double gridSeconds (double at) const;
     void layoutControls (juce::Rectangle<int>& r);
+    void loadPartFields();
+    /** The track the Track field shows (an index into the sheet's tracks). */
+    int shownPart() const;
 
     Application& app;
     bool loading_ = false;
@@ -128,18 +175,23 @@ private:
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>> (true);
 
     juce::TextButton detectBtn { "Detect" }, addBtn { "+ Note" }, deleteBtn { "Delete" },
-                     printBtn { "Print..." }, pngBtn { "Save PNG..." },
+                     autotuneBtn { "Autotune" }, viewBtn { "View" }, exportBtn { "Export" },
+                     applyTuneBtn { "Apply" }, resetTuneBtn { "Reset Lines" }, cancelTuneBtn { "Cancel" },
                      estimateBtn { "Estimate" }, doubleBtn { "x2" }, halfBtn { "/2" },
                      barAtPlayheadBtn { "Bar Line at Playhead" }, clearBarsBtn { "Clear Bar Map" };
     std::unique_ptr<sc::ui::CollapseChevron> collapseBtn;
     bool settingsCollapsed_ = false;
+    int shownPart_ = 0;
 
     juce::Label rangeLab, fftLab, notesLab, thresholdLab, minLenLab, roundLab, tempoLab, timeLab, firstBarLab,
                 transposeLab, clefLab, spellingLab, noteLab, startLab, lengthLab, noteInfo, status, hzLab, dbLab,
-                msLab, bpmLab, secLab, slashLab;
-    juce::ToggleButton autoRangeTgl { "Auto" }, trackTgl { "Track" }, overlayTgl { "Spectrogram" };
-    juce::TextEditor fMinEd, fMaxEd, thresholdEd, minLenEd, bpmEd, beatsEd, firstBarEd, noteEd, startEd, lengthEd;
-    juce::ComboBox fftCmb, notesCmb, roundCmb, unitCmb, transposeCmb, clefCmb, spellingCmb;
+                msLab, bpmLab, secLab, slashLab, titleLab, artistLab, textLab, partLab, partNameLab, instrumentLab,
+                tuneLab;
+    juce::ToggleButton autoRangeTgl { "Auto" }, multiTrackTgl { "Multi Track" }, vibratoTgl { "Keep Vibrato" };
+    juce::TextEditor fMinEd, fMaxEd, thresholdEd, minLenEd, bpmEd, beatsEd, firstBarEd, noteEd, startEd, lengthEd,
+                     titleEd, artistEd, partNameEd;
+    sc::ui::LineBreakEditor textEd;
+    juce::ComboBox fftCmb, notesCmb, roundCmb, unitCmb, transposeCmb, clefCmb, spellingCmb, partCmb, instrumentCmb;
 
     juce::Viewport viewport;
     std::unique_ptr<SheetView> sheet_;
@@ -168,15 +220,19 @@ public:
     float staffGap() const { return sp_; }
     /** The centre of a note's head (tests), or (-1, -1). */
     juce::Point<float> headCentre (int noteId) const;
-    /** The time and written pitch a double-click at p adds a note at. */
+    /** The time, written pitch and track a double-click at p adds a note at. */
     bool placeAt (juce::Point<float> p, double& seconds, int& writtenMidi) const;
+    bool placeAt (juce::Point<float> p, double& seconds, int& writtenMidi, int& part) const;
+    /** The tracks' scores the page shows. */
+    const std::vector<sc::music::Score>& parts() const { return parts_; }
 
 private:
     void layoutHits();
     void showMenu (const juce::MouseEvent& e);
     Application& app;
     MusicSheetPanel& owner;
-    sc::music::Score score_;
+    std::vector<sc::music::Score> parts_ { sc::music::Score() };
+    sc::music::Score score_;   // = parts_.front()
     sc::music::draw::Hits hits_;
     float sp_ = 7.0f;
     int dragNote_ = 0;

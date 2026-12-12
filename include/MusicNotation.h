@@ -19,6 +19,7 @@ namespace sc::music::draw
 struct Style
 {
     float sp = 8.0f;                       // staff line gap
+    juce::Colour background { juce::Colours::white };
     juce::Colour ink { juce::Colours::black };
     juce::Colour faint { juce::Colour (0xff808080) };   // bar numbers
     juce::Colour selected { juce::Colour (0xffe8590c) };
@@ -29,6 +30,18 @@ struct Style
 
     static Style page();    // black on white
     static Style track();   // light on the tracks' dark background
+    /** The panel's and the track's colour theme (the #227 review): dark =
+        track(), light = page(). */
+    static Style theme (bool dark) { return dark ? track() : page(); }
+};
+
+/** The texts above the music (the #227 review): the title (centred), the
+    artist (right), the subtitle (tempo, left) and the free text (left, one
+    or more lines). */
+struct Header
+{
+    juce::String title, subtitle, artist, text;
+    bool empty() const { return title.isEmpty() && subtitle.isEmpty() && artist.isEmpty() && text.isEmpty(); }
 };
 
 /** A system's staves: where the lines are and how steps map to heights. */
@@ -64,7 +77,8 @@ struct BarHit
     juce::Rectangle<float> box;
     int bar = 0;
     double t0 = 0.0, t1 = 0.0;
-    int system = 0;
+    int system = 0;         // index into Hits::systems (one per drawn track of a line)
+    int part = 0;           // the sheet's track (Score::part)
     std::vector<std::pair<double, float>> posX;   // the bar's (quarters, x) points (BarPlace)
     /** The position (quarters from the bar's start) under x. */
     double posAt (float x) const;
@@ -105,10 +119,14 @@ void drawClef (juce::Graphics& g, Clef clef, float x, const StaffGeom& geom, int
 // ----------------------------------------------------------------- page ----
 struct PageSystem
 {
-    StaffGeom geom;
-    std::vector<BarPlace> bars;
+    StaffGeom geom;                  // the first track's staves (= parts.front())
+    std::vector<StaffGeom> parts;    // one per track, top to bottom
+    std::vector<BarPlace> bars;      // shared by the tracks: their notes line up
     float left = 0.0f, right = 0.0f;
     bool timeSignature = false;
+    bool labels = false;             // the tracks' names before the staves (the first line)
+    float top() const { return parts.empty() ? geom.blockTop() : parts.front().blockTop(); }
+    float bottom() const { return parts.empty() ? geom.blockBottom() : parts.back().blockBottom(); }
 };
 
 struct PageLayout
@@ -118,20 +136,30 @@ struct PageLayout
 };
 
 /** Flows the bars into lines `width` wide (justified, the last line left
-    as it is), starting at `top`. */
+    as it is), starting at `top`; each line holds every track's staves, the
+    first line indented by `labelWidth` for their names. */
+PageLayout layoutPage (const std::vector<Score>& parts, float width, float sp, float top, float margin,
+                       float labelWidth = 0.0f);
 PageLayout layoutPage (const Score& score, float width, float sp, float top, float margin);
+/** The room the tracks' names take before the first line's staves (0 when none has one). */
+float labelWidth (const std::vector<Score>& parts, float sp);
 
-/** The page: an optional title and subtitle on top, then the systems.
-    Returns the layout drawn (its height includes the title). */
+/** The page: the header on top, then the systems. Returns the layout drawn
+    (its height includes the header). */
+PageLayout drawPage (juce::Graphics& g, const std::vector<Score>& parts, float width, float sp, const Header& header,
+                     const Style& st, Hits* hits);
 PageLayout drawPage (juce::Graphics& g, const Score& score, float width, float sp, const juce::String& title,
                      const juce::String& subtitle, const Style& st, Hits* hits);
-/** Height of the title block drawPage puts on top (0 without a title). */
+/** Height of the header drawPage puts on top (0 without one). */
+float titleHeight (const Header& header, float sp);
 float titleHeight (const juce::String& title, const juce::String& subtitle, float sp);
 
 /** The sheet as one image `width` pixels wide (Save as PNG), white. */
+juce::Image renderImage (const std::vector<Score>& parts, int width, const Header& header);
 juce::Image renderImage (const Score& score, int width, const juce::String& title, const juce::String& subtitle);
-/** The sheet cut into pages of pageW x pageH pixels (printing): systems
-    never split, the title on the first page, the page number on each. */
+/** The sheet cut into pages of pageW x pageH pixels (printing), white:
+    systems never split, the header on the first page, the page number on each. */
+std::vector<juce::Image> renderPages (const std::vector<Score>& parts, int pageW, int pageH, const Header& header);
 std::vector<juce::Image> renderPages (const Score& score, int pageW, int pageH, const juce::String& title,
                                       const juce::String& subtitle);
 
@@ -142,6 +170,11 @@ std::vector<juce::Image> renderPages (const Score& score, int pageW, int pageH, 
 StaffGeom trackGeom (const Score& score, juce::Rectangle<float> area);
 void drawTrack (juce::Graphics& g, const Score& score, const BarMap& map, juce::Rectangle<float> area,
                 const std::function<float (double)>& timeToX, double t0, double t1, const Style& st, Hits* hits);
+/** Several tracks (Multi Track) stacked in `area`, a grand staff taking
+    twice a single staff's height; one Hits for all. */
+std::vector<juce::Rectangle<float>> trackAreas (const std::vector<Score>& parts, juce::Rectangle<float> area);
+void drawTracks (juce::Graphics& g, const std::vector<Score>& parts, const BarMap& map, juce::Rectangle<float> area,
+                 const std::function<float (double)>& timeToX, double t0, double t1, const Style& st, Hits* hits);
 
 // ---------------------------------------------------------- spectrogram ----
 /** The notes over the spectrogram: each one a band a quarter tone either
@@ -150,5 +183,14 @@ void drawTrack (juce::Graphics& g, const Score& score, const BarMap& map, juce::
 void drawOverlay (juce::Graphics& g, const Sheet& sheet, juce::Rectangle<int> plot,
                   const std::vector<juce::Rectangle<int>>& rows, const std::function<float (double)>& timeToX,
                   const std::function<float (double hz, const juce::Rectangle<int>& row)>& freqToY,
-                  double t0, double t1, int selectedNote, int selectedBar);
+                  double t0, double t1, int selectedNote, int selectedBar,
+                  const std::vector<int>& rowChannels = {});
+/** The band a note takes in a row of the overlay (a quarter tone either
+    side of its frequency, at least 4 px high). */
+juce::Rectangle<float> overlayNoteBox (const Note& n, const juce::Rectangle<int>& row,
+                                       const std::function<float (double)>& timeToX,
+                                       const std::function<float (double hz, const juce::Rectangle<int>& row)>& freqToY);
+/** Whether a note is drawn in a row: a Multi Track note only in its channel's
+    row (when that channel is shown), the others in every row. */
+bool noteInRow (const Sheet& sheet, const Note& n, int rowChannel);
 } // namespace sc::music::draw

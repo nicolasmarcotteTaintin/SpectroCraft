@@ -32075,6 +32075,7 @@ static void testWriteDataToNewChannels()
 #include "regression/wheel_216.inc"         // Ctrl + wheel pans, Alt + wheel zooms vertically; pans stop at 0 Hz / Nyquist (#216)
 #include "regression/harmonics_219.inc"     // Select Harmonics / Store Harmonics as Group: a partial's other harmonics (#219)
 #include "regression/music_225.inc"         // the Music Sheet panel: notes, tempo map, staff, track (#225)
+#include "regression/music_227.inc"         // the #227 review: Multi Track, MIDI, View / Export, themes, Move, Autotune
 
 
 // SC_TEST_FILTER=<substring>[,<substring>...] runs only the tests whose
@@ -32390,6 +32391,9 @@ static int scRunUnitTestsImpl()
     SC_RUN_TEST ("music sheet: names, tempo map, JSON, score (#225)", testMusicModel225);
     SC_RUN_TEST ("music sheet: note detection (#225)", testMusicDetect225);
     SC_RUN_TEST ("music sheet: panel, page, track, overlay, saved in the WAV (#225)", testMusicPanel225);
+    SC_RUN_TEST ("music sheet: tracks, texts, MIDI, themes, layout (#227)", testMusicModel227);
+    SC_RUN_TEST ("music sheet: autotune pitch curves and correction (#227)", testMusicAutotune227);
+    SC_RUN_TEST ("music sheet: panel review, View / Export, Multi Track, Move, Autotune (#227)", testMusicPanel227);
     SC_RUN_TEST ("resample is undoable in the app, sessions included (#127)", testResampleUndoInApp);
     SC_RUN_TEST ("stereo pan only for files of 2 channels (#128)", testStereoPanOnlyForStereo);
     SC_RUN_TEST ("Ctrl+N and Y / N in the Save changes? question (#129)", testShortcuts129);

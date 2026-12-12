@@ -19,6 +19,7 @@ Style Style::page()
 Style Style::track()
 {
     Style s;
+    s.background = juce::Colour::fromRGB (30, 30, 30);
     s.ink = juce::Colour (0xffd8dce4);
     s.faint = juce::Colour (0xff8a93a3);
     s.selected = juce::Colour (0xffffb020);
@@ -457,7 +458,7 @@ void drawSystem (juce::Graphics& g, const Score& score, const StaffGeom& geom, c
         if (hits != nullptr)
             hits->bars.push_back ({ juce::Rectangle<float> (bp.x0, geom.blockTop(), bp.x1 - bp.x0,
                                                             geom.blockBottom() - geom.blockTop()),
-                                    bar.bar, bar.t0, bar.t1, systemIndex, bp.posX });
+                                    bar.bar, bar.t0, bar.t1, systemIndex, score.part, bp.posX });
     }
     // Ties that go on in the next line.
     g.setColour (st.ink);
@@ -523,30 +524,62 @@ Slots barSlots (const ScoreBar& bar, float sp)
 }
 } // namespace
 
+float labelWidth (const std::vector<Score>& parts, float sp)
+{
+    float w = 0.0f;
+    const juce::Font f (juce::FontOptions (1.5f * sp));
+    for (const auto& p : parts)
+        if (p.label.isNotEmpty())
+            w = std::max (w, juce::GlyphArrangement::getStringWidth (f, p.label));
+    return w > 0.0f ? std::min (w + 1.2f * sp, 24.0f * sp) : 0.0f;
+}
+
 PageLayout layoutPage (const Score& score, float width, float sp, float top, float margin)
 {
+    return layoutPage (std::vector<Score> { score }, width, sp, top, margin, 0.0f);
+}
+
+PageLayout layoutPage (const std::vector<Score>& parts, float width, float sp, float top, float margin, float labelW)
+{
     PageLayout L;
+    if (parts.empty()) return L;
+    const auto& lead = parts.front();
+    // A bar's room: every track's events together, so their notes line up.
     std::vector<Slots> slots;
-    slots.reserve (score.bars.size());
-    for (const auto& b : score.bars) slots.push_back (barSlots (b, sp));
+    slots.reserve (lead.bars.size());
+    for (size_t b = 0; b < lead.bars.size(); ++b)
+    {
+        ScoreBar merged = lead.bars[b];
+        for (size_t p = 1; p < parts.size(); ++p)
+            if (b < parts[p].bars.size())
+                merged.events.insert (merged.events.end(), parts[p].bars[b].events.begin(), parts[p].bars[b].events.end());
+        slots.push_back (barSlots (merged, sp));
+    }
 
     float y = top;
     size_t i = 0;
     bool first = true;
-    while (i < score.bars.size())
+    while (i < lead.bars.size())
     {
         PageSystem sys;
-        sys.geom = geomAt (score, y, sp);
-        sys.left = margin;
+        float py = y;
+        for (const auto& part : parts)
+        {
+            sys.parts.push_back (geomAt (part, py, sp));
+            py = sys.parts.back().blockBottom() - (parts.size() > 1 ? 2.0f * sp : 0.0f);
+        }
+        sys.geom = sys.parts.front();
+        sys.labels = first && labelW > 0.0f;
+        sys.left = margin + (sys.labels ? labelW : 0.0f) + (parts.size() > 1 ? 0.8f * sp : 0.0f);
         sys.right = width - margin;
         sys.timeSignature = first;
         const float start = sys.left + 0.4f * sp + clefWidth (sp) + (first ? timeSignatureWidth (sp) : 0.0f) + 0.3f * sp;
         const float avail = std::max (10.0f * sp, sys.right - start);
         size_t j = i;
         float sum = 0.0f;
-        while (j < score.bars.size() && (j == i || sum + slots[j].width <= avail))
+        while (j < lead.bars.size() && (j == i || sum + slots[j].width <= avail))
             sum += slots[j++].width;
-        const bool lastLine = j >= score.bars.size();
+        const bool lastLine = j >= lead.bars.size();
         const float scale = (lastLine && sum < avail * 0.75f) ? 1.0f : avail / std::max (1.0f, sum);
         float x = start;
         for (size_t k = i; k < j; ++k)
@@ -561,12 +594,12 @@ PageLayout layoutPage (const Score& score, float width, float sp, float top, flo
                 bp.posX.emplace_back (pos, cx + acc * scale);
                 cx += (acc + w) * scale;
             }
-            bp.posX.emplace_back (score.quartersPerBar, bp.x1);
+            bp.posX.emplace_back (lead.quartersPerBar, bp.x1);
             x = bp.x1;
             sys.bars.push_back (std::move (bp));
         }
         if (lastLine && scale == 1.0f) sys.right = x;
-        y = sys.geom.blockBottom() + 1.0f * sp;
+        y = sys.bottom() + 1.0f * sp;
         L.systems.push_back (std::move (sys));
         i = j;
         first = false;
@@ -575,30 +608,99 @@ PageLayout layoutPage (const Score& score, float width, float sp, float top, flo
     return L;
 }
 
+namespace
+{
+juce::StringArray textLines (const juce::String& text)
+{
+    juce::StringArray lines;
+    lines.addLines (text.trimEnd());
+    while (lines.size() > 40) lines.remove (lines.size() - 1);
+    return lines;
+}
+} // namespace
+
+float titleHeight (const Header& h, float sp)
+{
+    if (h.empty()) return 0.0f;
+    float y = 0.0f;
+    if (h.title.isNotEmpty()) y += 3.4f * sp;
+    if (h.subtitle.isNotEmpty() || h.artist.isNotEmpty()) y += 2.2f * sp;
+    if (h.text.trim().isNotEmpty()) y += (float) textLines (h.text).size() * 1.9f * sp + 0.4f * sp;
+    return y + 1.0f * sp;
+}
+
 float titleHeight (const juce::String& title, const juce::String& subtitle, float sp)
 {
-    if (title.isEmpty() && subtitle.isEmpty()) return 0.0f;
-    return (title.isNotEmpty() ? 3.4f * sp : 0.0f) + (subtitle.isNotEmpty() ? 2.2f * sp : 0.0f) + 1.0f * sp;
+    return titleHeight (Header { title, subtitle, {}, {} }, sp);
 }
 
 namespace
 {
-void drawTitle (juce::Graphics& g, float width, float sp, const juce::String& title, const juce::String& subtitle,
-                const Style& st, float margin)
+void drawTitle (juce::Graphics& g, float width, float sp, const Header& h, const Style& st, float margin)
 {
     float y = 1.0f * sp;
     g.setColour (st.ink);
-    if (title.isNotEmpty())
+    if (h.title.isNotEmpty())
     {
         g.setFont (juce::Font (juce::FontOptions (2.4f * sp, juce::Font::bold)));
-        g.drawText (title, juce::Rectangle<float> (0.0f, y, width, 3.0f * sp), juce::Justification::centred, true);
+        g.drawText (h.title, juce::Rectangle<float> (0.0f, y, width, 3.0f * sp), juce::Justification::centred, true);
         y += 3.4f * sp;
     }
-    if (subtitle.isNotEmpty())
+    if (h.subtitle.isNotEmpty() || h.artist.isNotEmpty())
     {
+        const juce::Rectangle<float> line (margin, y, width - 2.0f * margin, 1.8f * sp);
         g.setFont (juce::Font (juce::FontOptions (1.4f * sp)));
-        g.drawText (subtitle, juce::Rectangle<float> (margin, y, width - 2.0f * margin, 1.8f * sp),
-                    juce::Justification::centredLeft, true);
+        if (h.subtitle.isNotEmpty())
+            g.drawText (h.subtitle, line.withTrimmedRight (h.artist.isNotEmpty() ? line.getWidth() * 0.45f : 0.0f),
+                        juce::Justification::centredLeft, true);
+        if (h.artist.isNotEmpty())
+        {
+            g.setFont (juce::Font (juce::FontOptions (1.5f * sp, juce::Font::italic)));
+            g.drawText (h.artist, line.withTrimmedLeft (h.subtitle.isNotEmpty() ? line.getWidth() * 0.55f : 0.0f),
+                        juce::Justification::centredRight, true);
+        }
+        y += 2.2f * sp;
+    }
+    if (h.text.trim().isNotEmpty())
+    {
+        y += 0.4f * sp;
+        g.setFont (juce::Font (juce::FontOptions (1.35f * sp)));
+        for (const auto& line : textLines (h.text))
+        {
+            g.drawText (line, juce::Rectangle<float> (margin, y, width - 2.0f * margin, 1.8f * sp),
+                        juce::Justification::centredLeft, true);
+            y += 1.9f * sp;
+        }
+    }
+}
+
+void drawSystems (juce::Graphics& g, const std::vector<Score>& parts, const PageSystem& sys, size_t index, bool last,
+                  const Style& st, Hits* hits, float margin)
+{
+    const float sp = sys.geom.sp;
+    if (parts.size() > 1)
+    {
+        // The bracket that joins the tracks of a line.
+        g.setColour (st.ink);
+        const float top = sys.parts.front().top0, bottom = sys.parts.back().bottomLineOf (sys.parts.back().staves() - 1);
+        const float x = sys.left - 0.8f * sp;
+        g.fillRect (x, top - 0.5f * sp, 0.35f * sp, bottom - top + 1.0f * sp);
+        g.fillRect (x, top - 0.5f * sp, 1.0f * sp, 0.2f * sp);
+        g.fillRect (x, bottom + 0.3f * sp, 1.0f * sp, 0.2f * sp);
+    }
+    for (size_t p = 0; p < parts.size() && p < sys.parts.size(); ++p)
+    {
+        const auto& geo = sys.parts[p];
+        drawSystem (g, parts[p], geo, sys.bars, sys.left, sys.right, true, sys.timeSignature, st, hits,
+                    (int) (index * parts.size() + p), last);
+        if (sys.labels && parts[p].label.isNotEmpty())
+        {
+            g.setColour (st.ink);
+            g.setFont (juce::Font (juce::FontOptions (1.5f * sp)));
+            const float cy = (geo.top0 + geo.bottomLineOf (geo.staves() - 1)) * 0.5f;
+            g.drawText (parts[p].label, juce::Rectangle<float> (margin, cy - sp, sys.left - margin - 1.4f * sp, 2.0f * sp),
+                        juce::Justification::centredRight, true);
+        }
     }
 }
 } // namespace
@@ -606,15 +708,23 @@ void drawTitle (juce::Graphics& g, float width, float sp, const juce::String& ti
 PageLayout drawPage (juce::Graphics& g, const Score& score, float width, float sp, const juce::String& title,
                      const juce::String& subtitle, const Style& st, Hits* hits)
 {
-    const float th = titleHeight (title, subtitle, sp);
-    drawTitle (g, width, sp, title, subtitle, st, 2.0f * sp);
-    auto L = layoutPage (score, width, sp, th, 2.0f * sp);
+    return drawPage (g, std::vector<Score> { score }, width, sp, Header { title, subtitle, {}, {} }, st, hits);
+}
+
+PageLayout drawPage (juce::Graphics& g, const std::vector<Score>& parts, float width, float sp, const Header& header,
+                     const Style& st, Hits* hits)
+{
+    const float th = titleHeight (header, sp);
+    const float margin = 2.0f * sp;
+    drawTitle (g, width, sp, header, st, margin);
+    auto L = layoutPage (parts, width, sp, th, margin, labelWidth (parts, sp));
     if (hits != nullptr) hits->clear();
     const auto clip = g.getClipBounds().toFloat();
     for (size_t s = 0; s < L.systems.size(); ++s)
     {
         const auto& sys = L.systems[s];
-        if (sys.geom.blockBottom() < clip.getY() || sys.geom.blockTop() > clip.getBottom())
+        const bool last = s + 1 == L.systems.size();
+        if (sys.bottom() < clip.getY() || sys.top() > clip.getBottom())
         {
             // Off screen: only its places, for the clicks.
             if (hits != nullptr)
@@ -622,54 +732,62 @@ PageLayout drawPage (juce::Graphics& g, const Score& score, float width, float s
                 juce::Image none (juce::Image::ARGB, 1, 1, true);
                 juce::Graphics dummy (none);
                 dummy.reduceClipRegion (0, 0, 0, 0);
-                drawSystem (dummy, score, sys.geom, sys.bars, sys.left, sys.right, true, sys.timeSignature, st, hits,
-                            (int) s, s + 1 == L.systems.size());
+                drawSystems (dummy, parts, sys, s, last, st, hits, margin);
             }
             continue;
         }
-        drawSystem (g, score, sys.geom, sys.bars, sys.left, sys.right, true, sys.timeSignature, st, hits, (int) s,
-                    s + 1 == L.systems.size());
+        drawSystems (g, parts, sys, s, last, st, hits, margin);
     }
     return L;
 }
 
-juce::Image renderImage (const Score& score, int width, const juce::String& title, const juce::String& subtitle)
+juce::Image renderImage (const std::vector<Score>& parts, int width, const Header& header)
 {
     width = std::clamp (width, 200, 8000);
     const float sp = (float) width / 140.0f;
-    const float th = titleHeight (title, subtitle, sp);
-    const auto L = layoutPage (score, (float) width, sp, th, 2.0f * sp);
+    const float th = titleHeight (header, sp);
+    const auto L = layoutPage (parts, (float) width, sp, th, 2.0f * sp, labelWidth (parts, sp));
     const int height = std::clamp ((int) std::ceil (L.height + 2.0f * sp), 50, 30000);
     juce::Image img (juce::Image::RGB, width, height, true);
     juce::Graphics g (img);
     g.fillAll (juce::Colours::white);
-    drawPage (g, score, (float) width, sp, title, subtitle, Style::page(), nullptr);
+    drawPage (g, parts, (float) width, sp, header, Style::page(), nullptr);
     return img;
+}
+
+juce::Image renderImage (const Score& score, int width, const juce::String& title, const juce::String& subtitle)
+{
+    return renderImage (std::vector<Score> { score }, width, Header { title, subtitle, {}, {} });
 }
 
 std::vector<juce::Image> renderPages (const Score& score, int pageW, int pageH, const juce::String& title,
                                       const juce::String& subtitle)
 {
+    return renderPages (std::vector<Score> { score }, pageW, pageH, Header { title, subtitle, {}, {} });
+}
+
+std::vector<juce::Image> renderPages (const std::vector<Score>& parts, int pageW, int pageH, const Header& header)
+{
     pageW = std::clamp (pageW, 200, 8000);
     pageH = std::clamp (pageH, 200, 12000);
     const float sp = (float) pageW / 140.0f;
     const float margin = 4.0f * sp;
-    const float th = titleHeight (title, subtitle, sp);
-    const auto L = layoutPage (score, (float) pageW, sp, 0.0f, margin);
+    const float th = titleHeight (header, sp);
+    const auto L = layoutPage (parts, (float) pageW, sp, 0.0f, margin, labelWidth (parts, sp));
 
-    // Systems on pages: never cut, the title on the first one.
+    // Systems on pages: never cut, the header on the first one.
     std::vector<std::vector<std::pair<size_t, float>>> pages (1);   // (system, dy)
     float y = margin + th;
     for (size_t s = 0; s < L.systems.size(); ++s)
     {
-        const auto& geo = L.systems[s].geom;
-        const float h = geo.blockBottom() - geo.blockTop();
+        const auto& sys = L.systems[s];
+        const float h = sys.bottom() - sys.top();
         if (y + h > (float) pageH - margin - 2.0f * sp && ! pages.back().empty())
         {
             pages.emplace_back();
             y = margin;
         }
-        pages.back().emplace_back (s, y - geo.blockTop());
+        pages.back().emplace_back (s, y - sys.top());
         y += h + 1.0f * sp;
     }
     std::vector<juce::Image> out;
@@ -683,15 +801,22 @@ std::vector<juce::Image> renderPages (const Score& score, int pageW, int pageH, 
         {
             juce::Graphics::ScopedSaveState save (g);
             g.addTransform (juce::AffineTransform::translation (0.0f, margin - 1.0f * sp));
-            drawTitle (g, (float) pageW, sp, title, subtitle, st, margin);
+            drawTitle (g, (float) pageW, sp, header, st, margin);
         }
         for (const auto& [s, dy] : pages[p])
         {
             auto sys = L.systems[s];
-            sys.geom.top0 += dy;
-            sys.geom.top1 += dy;
-            drawSystem (g, score, sys.geom, sys.bars, sys.left, sys.right, true, sys.timeSignature, st, nullptr,
-                        (int) s, s + 1 == L.systems.size());
+            for (auto* geo : { &sys.geom })
+            {
+                geo->top0 += dy;
+                geo->top1 += dy;
+            }
+            for (auto& geo : sys.parts)
+            {
+                geo.top0 += dy;
+                geo.top1 += dy;
+            }
+            drawSystems (g, parts, sys, s, s + 1 == L.systems.size(), st, nullptr, margin);
         }
         if (pages.size() > 1)
         {
@@ -750,19 +875,81 @@ void drawTrack (juce::Graphics& g, const Score& score, const BarMap& map, juce::
     drawSystem (g, score, geo, places, area.getX(), area.getRight(), false, false, st, hits, 0, false);
 }
 
+std::vector<juce::Rectangle<float>> trackAreas (const std::vector<Score>& parts, juce::Rectangle<float> area)
+{
+    std::vector<juce::Rectangle<float>> out;
+    float total = 0.0f;
+    for (const auto& p : parts) total += p.grand ? 2.0f : 1.0f;
+    if (total <= 0.0f) return out;
+    float y = area.getY();
+    for (const auto& p : parts)
+    {
+        const float h = area.getHeight() * (p.grand ? 2.0f : 1.0f) / total;
+        out.push_back ({ area.getX(), y, area.getWidth(), h });
+        y += h;
+    }
+    return out;
+}
+
+void drawTracks (juce::Graphics& g, const std::vector<Score>& parts, const BarMap& map, juce::Rectangle<float> area,
+                 const std::function<float (double)>& timeToX, double t0, double t1, const Style& st, Hits* hits)
+{
+    if (hits != nullptr) hits->clear();
+    const auto areas = trackAreas (parts, area);
+    for (size_t p = 0; p < parts.size() && p < areas.size(); ++p)
+    {
+        Hits mine;
+        drawTrack (g, parts[p], map, areas[p], timeToX, t0, t1, st, hits != nullptr ? &mine : nullptr);
+        if (hits == nullptr) continue;
+        const int base = (int) hits->systems.size();
+        for (auto b : mine.bars)
+        {
+            b.system += base;
+            hits->bars.push_back (std::move (b));
+        }
+        hits->notes.insert (hits->notes.end(), mine.notes.begin(), mine.notes.end());
+        hits->systems.insert (hits->systems.end(), mine.systems.begin(), mine.systems.end());
+    }
+}
+
 // ---------------------------------------------------------- spectrogram ----
+bool noteInRow (const Sheet& sheet, const Note& n, int rowChannel)
+{
+    if (rowChannel < 0 || n.part < 0 || n.part >= (int) sheet.parts.size()) return true;
+    const int ch = sheet.parts[(size_t) n.part].channel;
+    return ch < 0 || ch == rowChannel;
+}
+
+juce::Rectangle<float> overlayNoteBox (const Note& n, const juce::Rectangle<int>& row,
+                                       const std::function<float (double)>& timeToX,
+                                       const std::function<float (double hz, const juce::Rectangle<int>& row)>& freqToY)
+{
+    const double q = std::pow (2.0, 1.0 / 24.0);
+    const double f = n.frequency();
+    const float x0 = timeToX (n.start), x1 = std::max (x0 + 2.0f, timeToX (n.end));
+    float yTop = freqToY (f * q, row), yBot = freqToY (f / q, row);
+    if (yBot - yTop < 4.0f)
+    {
+        const float c = (yTop + yBot) * 0.5f;
+        yTop = c - 2.0f;
+        yBot = c + 2.0f;
+    }
+    return { x0, yTop, x1 - x0, yBot - yTop };
+}
+
 void drawOverlay (juce::Graphics& g, const Sheet& sheet, juce::Rectangle<int> plot,
                   const std::vector<juce::Rectangle<int>>& rows, const std::function<float (double)>& timeToX,
                   const std::function<float (double hz, const juce::Rectangle<int>& row)>& freqToY,
-                  double t0, double t1, int selectedNote, int selectedBar)
+                  double t0, double t1, int selectedNote, int selectedBar, const std::vector<int>& rowChannels)
 {
     const BarMap map (sheet.tempo);
     const double b0 = std::floor (map.barAt (t0)), b1 = std::ceil (map.barAt (t1));
     const bool barsFit = (b1 - b0) < (double) plot.getWidth() / 6.0;
-    const double q = std::pow (2.0, 1.0 / 24.0);
     g.setFont (juce::Font (juce::FontOptions (11.0f)));
-    for (const auto& rowIn : rows)
+    for (size_t ri = 0; ri < rows.size(); ++ri)
     {
+        const auto& rowIn = rows[ri];
+        const int rowChannel = ri < rowChannels.size() ? rowChannels[ri] : -1;
         const auto row = rowIn.getIntersection (plot);
         if (row.isEmpty()) continue;
         juce::Graphics::ScopedSaveState save (g);
@@ -791,17 +978,10 @@ void drawOverlay (juce::Graphics& g, const Sheet& sheet, juce::Rectangle<int> pl
         }
         for (const auto& n : sheet.notes)
         {
-            if (n.end < t0 || n.start > t1) continue;
+            if (n.end < t0 || n.start > t1 || ! noteInRow (sheet, n, rowChannel)) continue;
             const double f = n.frequency();
-            const float x0 = timeToX (n.start), x1 = std::max (x0 + 2.0f, timeToX (n.end));
-            float yTop = freqToY (f * q, row), yBot = freqToY (f / q, row);
-            if (yBot - yTop < 4.0f)
-            {
-                const float c = (yTop + yBot) * 0.5f;
-                yTop = c - 2.0f;
-                yBot = c + 2.0f;
-            }
-            const juce::Rectangle<float> r (x0, yTop, x1 - x0, yBot - yTop);
+            const juce::Rectangle<float> r = overlayNoteBox (n, rowIn, timeToX, freqToY);
+            const float x0 = r.getX(), x1 = r.getRight(), yTop = r.getY();
             const bool sel = n.id == selectedNote;
             g.setColour (sel ? juce::Colour (0x80ffb020) : juce::Colour (0x5530d0ff));
             g.fillRect (r);

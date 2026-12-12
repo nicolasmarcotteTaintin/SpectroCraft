@@ -3,8 +3,9 @@
  * the data tracks (like the Tables panel's dedicated track) that shows the
  * active file's notes as one continuous line of music, each bar between its
  * times, so the notes line up with what the waveform and the spectrogram show.
- * Shown when the sheet's "Track" option is on (Music Sheet panel, or View >
- * Music Sheet Track).
+ * Shown when the Music Sheet panel's View > Dedicated Track is on (the
+ * user's choice for every file, Application::musicView), in the dark or the
+ * light theme chosen there; with Multi Track, one staff per track.
  *
  * A click on a note picks it (the playhead goes to it), a click in a bar picks
  * the bar; a bar line dragged sideways moves (remaps) that bar; the wheel and
@@ -43,7 +44,9 @@ public:
     float xOfTime (double t) const;
     /** The bar line (0 = start of bar 1) within a few pixels of x, INT_MIN when none. */
     int barLineNear (float x) const;
-    const sc::music::Score& score() const { return score_; }
+    /** The first track's score (the only one without Multi Track). */
+    const sc::music::Score& score() const { return parts_.front(); }
+    const std::vector<sc::music::Score>& parts() const { return parts_; }
     /** Where the notes and bars were drawn last (filled by paint, or by layoutHits()). */
     const sc::music::draw::Hits& hits() const { return hits_; }
     /** Computes the hits without drawing (headless tests). */
@@ -54,7 +57,7 @@ public:
 private:
     void drawInto (juce::Graphics& g);
     Application& app;
-    sc::music::Score score_;
+    std::vector<sc::music::Score> parts_ { sc::music::Score() };
     sc::music::draw::Hits hits_;
     double t0 = 0.0, t1 = 1.0, playheadT = 0.0;
     juce::Range<double> sel_;

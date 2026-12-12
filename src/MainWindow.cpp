@@ -693,7 +693,7 @@ MainWindow::MainWindow (Application& appIn, const juce::String& name)
     drawingPanel->onCloseRequested    = [this] { setPanelVisible ("drawing", false); };
     modelPanel->onCloseRequested      = [this] { setPanelVisible ("model", false); };
     musicPanel->onCloseRequested      = [this] { setPanelVisible ("musicsheet", false); };
-    musicPanel->onTrackToggled        = [this] { resized(); };
+    musicPanel->onTrackToggled        = [this] { resized(); repaintTracks(); };
     // Render Selection writes a new channel: a streamed file is loaded into
     // memory first (runDestructiveEdit), then the render runs here.
     modelPanel->onRenderSelectionRequested = [this]
@@ -1159,8 +1159,14 @@ MainWindow::MainWindow (Application& appIn, const juce::String& name)
     app.musicOverlayShown = [this]
     {
         const auto* s = app.doc() != nullptr ? &app.doc()->musicSheet : nullptr;
-        return s != nullptr && s->display.showOverlay && ! s->notes.empty()
+        return s != nullptr && app.musicView.overlay && (! s->notes.empty() || app.autotuneShown())
                && (isPanelOpen ("musicsheet") || musicTrackWanted());
+    };
+    // The #227 review's Autotune: Apply shifts the audio as an edit (a
+    // streamed file is loaded first; the views follow).
+    app.onApplyAutotune = [this]
+    {
+        runDestructiveEdit ([this] (std::string* e) { return app.applyAutotune (e); });
     };
     app.onModelPickChanged = [this]
     {
@@ -1924,7 +1930,7 @@ void MainWindow::handleTablesSepDrag (const juce::MouseEvent& e)
 bool MainWindow::musicTrackWanted() const
 {
     const auto* d = app.doc();
-    return d != nullptr && d->musicSheet.display.showTrack && app.audioEngine().isFileLoaded();
+    return d != nullptr && app.musicView.track && app.audioEngine().isFileLoaded();
 }
 
 // ------------------------------------------------- Left panel layout
@@ -4178,6 +4184,7 @@ void MainWindow::activateDocUI()
     // Music Sheet (issue #225): another file, another sheet; nothing picked.
     app.musicSelectedNote = 0;
     app.musicSelectedBar = INT_MIN;
+    if (! app.autotuneShown()) app.stopAutotune();   // the Autotune lines belong to their file
     if (musicPanel) musicPanel->refresh();
     if (musicTrack)
     {

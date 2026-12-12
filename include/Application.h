@@ -15,6 +15,7 @@
 #include "TrackIndicators.h"   // sc::ind::StoredRange (storedCurveRanges)
 #include "Favorites.h"         // File > Open Favorite (issue #196)
 #include "HarmonicSelect.h"    // Select Harmonics (issue #219)
+#include "PitchCorrect.h"      // the Music Sheet's Autotune (the #227 review)
 #include <vector>
 #include <memory>
 #include <functional>
@@ -958,9 +959,86 @@ public:
         replaces the notes that start in it. */
     bool detectMusicNotes (juce::String* err = nullptr, const std::function<bool (double)>& progress = {});
     /** Set by MainWindow: true while the notes are drawn over the spectrogram
-        (the Music Sheet panel open or its track shown, and the sheet's
-        "Spectrogram" option on). */
+        (the Music Sheet panel open or its track shown, and the panel's
+        View > Spectrogram on). */
     std::function<bool()> musicOverlayShown;
+    /** The sources Detect reads: the visible channels mixed (track 0), or
+        with Multi Track each visible channel on its own (track = channel). */
+    std::vector<sc::music::TrackSource> musicSources (const FileDoc& d) const;
+    /** One channel of the file, for Multi Track and the Autotune. */
+    sc::music::Source musicChannelSource (const FileDoc& d, int channel) const;
+    /** After a detection from `sources`: the tracks exist and know their channel. */
+    void applyDetectedTracks (FileDoc& d, const std::vector<sc::music::TrackSource>& sources);
+    /** Reads the View choices (the constructor). */
+    void loadMusicPrefs();
+
+    // The #227 review: the panel's View menu (the user's choice for every
+    // file, settings key "music_view"), and the analysis / display settings
+    // remembered from one file to the next ("music_settings").
+    struct MusicView
+    {
+        bool track = false;      // View > Dedicated Track
+        bool overlay = true;     // View > Spectrogram (the notes over it)
+        bool panelDark = true;   // the panel's sheet in the app's colours (Print / PNG stay white)
+        bool trackDark = true;   // the dedicated track's colours
+        bool operator== (const MusicView& o) const
+        {
+            return track == o.track && overlay == o.overlay && panelDark == o.panelDark && trackDark == o.trackDark;
+        }
+    };
+    MusicView musicView;
+    /** Sets and saves the View choices; the panel, the track and the overlay follow. */
+    void setMusicView (const MusicView& v);
+    /** Remembers the active sheet's analysis and display settings for the
+        files that have no sheet yet. */
+    void rememberMusicSettings();
+    /** A file without a saved sheet takes the remembered settings (called on
+        activation; harmless on a sheet that has its own). */
+    void seedMusicSheet (FileDoc& d);
+    /** View > Reset Settings: the active sheet's analysis and display, the
+        remembered ones and the View choices back to their defaults (the
+        notes, the tempo, the texts and the tracks stay). */
+    void resetMusicSettings();
+
+    // The #227 review's Autotune: each note's measured pitch (yellow on the
+    // spectrogram) and its correction (green, the note's own pitch unless
+    // redrawn), then Apply shifts the audio. Headless DSP: include/PitchCorrect.h.
+    struct AutotuneLine
+    {
+        int noteId = 0;
+        double refHz = 0.0;             // where the pitch was searched (the note's first measure)
+        double start = 0.0, end = 0.0;  // the note's span when measured
+        int midi = 60;                  // the note's pitch the target follows
+        sc::pitchfix::Curve measured, target;
+        bool custom = false;            // the green line was redrawn by hand
+    };
+    struct Autotune
+    {
+        bool active = false;
+        int docId = -1;
+        bool keepVibrato = false;       // the green line keeps the measured wobble
+        std::vector<AutotuneLine> lines;
+    };
+    Autotune autotune;
+    /** Measures the notes of the time selection (else all of them) and shows
+        the lines; false with a message when there is no note to measure. */
+    bool startAutotune (juce::String* err = nullptr);
+    void stopAutotune();
+    /** The lines are shown for the active file. */
+    bool autotuneShown() const;
+    AutotuneLine* autotuneLine (int noteId);
+    /** The lines follow their notes: a moved note is measured again, a green
+        line not redrawn follows its note's pitch. */
+    void refreshAutotune();
+    /** The green lines that were not redrawn: flat, or keeping the vibrato. */
+    void setAutotuneKeepVibrato (bool keep);
+    /** Every green line back to its note's pitch. */
+    void resetAutotuneTargets();
+    /** Shifts the audio under the lines (one undo step) and hides them. */
+    bool applyAutotune (std::string* err = nullptr);
+    /** Set by MainWindow: runs applyAutotune as an edit (streamed files are
+        loaded first, the views refreshed). */
+    std::function<void()> onApplyAutotune;
 
     /** The active document's tables (empty vector when no file is open). */
     std::vector<sc::tables::TableData>& activeTables();

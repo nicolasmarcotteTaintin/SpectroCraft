@@ -47,6 +47,21 @@ namespace
         return (int) std::ceil (juce::GlyphArrangement::getStringWidth (l.getFont(), l.getText())) + 14;
     }
 
+    /** Wide enough for its longest item and the arrow (the #227 review: Round to and
+        Accidentals were cut). */
+    int comboWidth (juce::ComboBox& c, int minW = 44)
+    {
+        // The look-and-feel's own text size for a box 22 px high.
+        const int h0 = c.getHeight();
+        if (h0 != 22) c.setSize (std::max (1, c.getWidth()), 22);
+        const juce::Font f = c.getLookAndFeel().getComboBoxFont (c);
+        if (h0 != 22) c.setSize (c.getWidth(), h0);
+        float w = 0.0f;
+        for (int i = 0; i < c.getNumItems(); ++i)
+            w = std::max (w, juce::GlyphArrangement::getStringWidth (f, c.getItemText (i)));
+        return std::max (minW, (int) std::ceil (w) + 44);   // the arrow (30) and the label's borders (10)
+    }
+
     const int kRoundValues[] = { 0, 2, 4, 8, 16, 32 };
     const int kFftSizes[] = { 0, 2048, 4096, 8192, 16384, 32768 };
     const int kUnits[] = { 2, 4, 8, 16 };
@@ -63,9 +78,13 @@ MusicSheetPanel::SheetView::SheetView (Application& a, MusicSheetPanel& o) : app
 void MusicSheetPanel::SheetView::rebuild (int width)
 {
     const auto* d = app.doc();
-    score_ = d != nullptr ? mu::buildScore (d->musicSheet) : mu::Score();
+    parts_ = d != nullptr ? mu::buildParts (d->musicSheet) : std::vector<mu::Score> { mu::Score() };
+    if (parts_.empty()) parts_.emplace_back();
+    score_ = parts_.front();
     width = std::max (120, width);
-    const auto L = md::layoutPage (score_, (float) width, sp_, 0.0f, 2.0f * sp_);
+    const auto header = owner.pageHeader();
+    const auto L = md::layoutPage (parts_, (float) width, sp_, md::titleHeight (header, sp_), 2.0f * sp_,
+                                   md::labelWidth (parts_, sp_));
     setSize (width, std::max (60, (int) std::ceil (L.height + sp_)));
     layoutHits();
     repaint();
@@ -76,21 +95,22 @@ void MusicSheetPanel::SheetView::layoutHits()
     juce::Image none (juce::Image::ARGB, 1, 1, true);
     juce::Graphics g (none);
     g.reduceClipRegion (0, 0, 0, 0);
-    auto st = md::Style::page();
-    md::drawPage (g, score_, (float) getWidth(), sp_, {}, {}, st, &hits_);
+    auto st = md::Style::theme (app.musicView.panelDark);
+    md::drawPage (g, parts_, (float) getWidth(), sp_, owner.pageHeader(), st, &hits_);
 }
 
 void MusicSheetPanel::SheetView::paint (juce::Graphics& g)
 {
-    g.fillAll (juce::Colours::white);
-    auto st = md::Style::page();
+    // The app's colours or white (the #227 review); Print and PNG stay white.
+    auto st = md::Style::theme (app.musicView.panelDark);
+    g.fillAll (st.background);
     st.selectedNote = app.musicSelectedNote;
     st.selectedBar = app.musicSelectedBar;
-    md::drawPage (g, score_, (float) getWidth(), sp_, {}, {}, st, &hits_);
+    md::drawPage (g, parts_, (float) getWidth(), sp_, owner.pageHeader(), st, &hits_);
     const auto* d = app.doc();
     if (d == nullptr || d->musicSheet.notes.empty())
     {
-        g.setColour (juce::Colour (0xff707070));
+        g.setColour (st.faint);
         g.setFont (12.0f);
         g.drawText (d == nullptr ? juce::String ("Open a file to write its notes here.")
                                  : juce::String ("No notes yet: Detect finds them in the selection (or the whole file)."),
@@ -107,9 +127,16 @@ juce::Point<float> MusicSheetPanel::SheetView::headCentre (int noteId) const
 
 bool MusicSheetPanel::SheetView::placeAt (juce::Point<float> p, double& seconds, int& writtenMidi) const
 {
+    int part = 0;
+    return placeAt (p, seconds, writtenMidi, part);
+}
+
+bool MusicSheetPanel::SheetView::placeAt (juce::Point<float> p, double& seconds, int& writtenMidi, int& part) const
+{
     const auto* d = app.doc();
     const auto* bh = hits_.barAt (p);
     if (d == nullptr || bh == nullptr || bh->system < 0 || bh->system >= (int) hits_.systems.size()) return false;
+    part = bh->part;
     const auto& geo = hits_.systems[(size_t) bh->system];
     const int staff = geo.staffAtY (p.y);
     writtenMidi = std::clamp (mu::naturalMidi (geo.stepAtY (staff, p.y)), 0, 127);
@@ -134,16 +161,17 @@ void MusicSheetPanel::SheetView::mouseDown (const juce::MouseEvent& e)
     if (const int id = hits_.noteAt (e.position); id != 0)
     {
         app.selectMusicNote (id);
-        for (const auto& b : score_.bars)
-            for (const auto& ev : b.events)
-                for (const auto& n : ev.notes)
-                    if (n.noteId == id)
-                    {
-                        dragNote_ = id;
-                        dragStep0_ = n.step;
-                        dragAlter0_ = n.midi - mu::naturalMidi (n.step);
-                        dragStaff_ = ev.staff;
-                    }
+        for (const auto& part : parts_)   // every track's staff (Multi Track)
+            for (const auto& b : part.bars)
+                for (const auto& ev : b.events)
+                    for (const auto& n : ev.notes)
+                        if (n.noteId == id)
+                        {
+                            dragNote_ = id;
+                            dragStep0_ = n.step;
+                            dragAlter0_ = n.midi - mu::naturalMidi (n.step);
+                            dragStaff_ = ev.staff;
+                        }
         dragY0_ = e.position.y;
         return;
     }
@@ -181,9 +209,9 @@ void MusicSheetPanel::SheetView::mouseDoubleClick (const juce::MouseEvent& e)
 {
     if (e.mods.isPopupMenu() || hits_.noteAt (e.position) != 0) return;
     double t = 0.0;
-    int written = 60;
-    if (placeAt (e.position, t, written))
-        owner.addNoteAt (t, written);
+    int written = 60, part = 0;
+    if (placeAt (e.position, t, written, part))
+        owner.addNoteAt (t, written, part);
 }
 
 bool MusicSheetPanel::SheetView::keyPressed (const juce::KeyPress& k)
@@ -268,16 +296,20 @@ MusicSheetPanel::MusicSheetPanel (Application& appIn) : app (appIn)
         { &detectBtn, "music-detect", "Find the notes in the time selection (or the whole file) with the settings below. The notes that start there are replaced." },
         { &addBtn, "music-add", "Add a note at the playhead: the pitch in the Note field, one beat long. A double-click on the staff adds one there too." },
         { &deleteBtn, "music-delete", "Delete the picked note (Del)." },
-        { &printBtn, "music-print", "Print the sheet, with the file's name and tempo." },
-        { &pngBtn, "music-png", "Save the sheet as a PNG picture." },
+        { &autotuneBtn, "music-autotune", "Autotune: mark each note's pitch on the spectrogram (yellow) and its correction (green: the note's own pitch). Redraw a green line by dragging it with the Move tool, then Apply. Notes of the time selection, else all." },
+        { &viewBtn, "music-view", "What is shown: the dedicated track, the notes over the spectrogram, the colour themes; Reset Settings." },
+        { &exportBtn, "music-export", "Print the sheet, save it as a PNG picture (both on white) or as a MIDI file." },
+        { &applyTuneBtn, "music-autotune-apply", "Shift the audio so each yellow line follows its green one (one undo step)." },
+        { &resetTuneBtn, "music-autotune-reset", "Every green line back to its note's pitch." },
+        { &cancelTuneBtn, "music-autotune-cancel", "Hide the Autotune lines; the audio is not changed." },
         { &estimateBtn, "music-estimate", "Guess the tempo from the notes' starts, and start bar 1 on the first note's beat (clears the bar map)." },
         { &doubleBtn, "music-tempo-x2", "Twice the tempo (bar 1 stays where it is)." },
         { &halfBtn, "music-tempo-half", "Half the tempo (bar 1 stays where it is)." },
         { &barAtPlayheadBtn, "music-bar-at-playhead", "Move the bar line nearest the playhead onto it: the bars before and after it follow (a bar map). Bar lines can also be dragged in the dedicated track." },
         { &clearBarsBtn, "music-clear-bars", "Forget the bar lines moved by hand: the bars follow the tempo again." },
         { &autoRangeTgl, "music-auto-range", "On: the spectral selection's band when there is one, else 50 - 2000 Hz. Off: the range typed on the right." },
-        { &trackTgl, "music-track", "Show the notes in a track above the waveform and the spectrogram, on one line in time with them." },
-        { &overlayTgl, "music-overlay", "Draw the notes and the bar lines over the spectrogram while this panel or the track is shown." },
+        { &multiTrackTgl, "music-multi-track", "Each channel of the file is analysed on its own and becomes a track of the sheet, with its own staff, name and instrument. Off: the visible channels are mixed into one track." },
+        { &vibratoTgl, "music-autotune-vibrato", "On: the green lines keep the measured wobble (vibrato), centred on the note. Off: a flat line on the note's pitch." },
     };
     for (const auto& b : buttons)
     {
@@ -285,16 +317,30 @@ MusicSheetPanel::MusicSheetPanel (Application& appIn) : app (appIn)
         b.b->setTooltip (b.tip);
         addAndMakeVisible (b.b);
     }
-    for (auto* t : { &autoRangeTgl, &trackTgl, &overlayTgl })
-    {
+    for (auto* t : { &autoRangeTgl, &multiTrackTgl, &vibratoTgl })
         t->setColour (juce::ToggleButton::textColourId, kText);
-        t->onClick = [this] { settingsChanged(); };
-    }
+    autoRangeTgl.onClick = [this] { settingsChanged(); };
+    multiTrackTgl.onClick = [this] { settingsChanged(); };
+    vibratoTgl.onClick = [this] { app.setAutotuneKeepVibrato (vibratoTgl.getToggleState()); };
     detectBtn.onClick = [this] { detect(); };
     addBtn.onClick = [this] { addNoteAtPlayhead(); };
     deleteBtn.onClick = [this] { deleteSelectedNote(); };
-    printBtn.onClick = [this] { print(); };
-    pngBtn.onClick = [this] { savePngWithDialog(); };
+    autotuneBtn.setClickingTogglesState (false);
+    autotuneBtn.onClick = [this] { app.autotuneShown() ? cancelAutotune() : (void) startAutotune(); };
+    applyTuneBtn.onClick = [this] { applyAutotune(); };
+    resetTuneBtn.onClick = [this] { app.resetAutotuneTargets(); showStatus ("The green lines are back on their notes."); };
+    cancelTuneBtn.onClick = [this] { cancelAutotune(); };
+    juce::Component::SafePointer<MusicSheetPanel> safe (this);
+    viewBtn.onClick = [this, safe]
+    {
+        viewMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&viewBtn),
+                                  [safe] (int id) { if (safe && id != 0) safe->runMenuItem (id); });
+    };
+    exportBtn.onClick = [this, safe]
+    {
+        exportMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&exportBtn),
+                                    [safe] (int id) { if (safe && id != 0) safe->runMenuItem (id); });
+    };
     estimateBtn.onClick = [this] { estimateTempo(); };
     doubleBtn.onClick = [this] { scaleTempo (2.0); };
     halfBtn.onClick = [this] { scaleTempo (0.5); };
@@ -319,6 +365,13 @@ MusicSheetPanel::MusicSheetPanel (Application& appIn) : app (appIn)
     styleLabel (transposeLab, "Transpose", "Semitones added to the notes written on the sheet (the audio and the spectrogram keep the real pitch).");
     styleLabel (clefLab, "Clef");
     styleLabel (spellingLab, "Accidentals", "Black keys written as sharps or as flats.");
+    styleLabel (titleLab, "Title", "The sheet's title (empty: the file's name).");
+    styleLabel (artistLab, "Artist", "Written at the right, under the title.");
+    styleLabel (textLab, "Text", "Free text under the title (Shift+Enter starts a new line).");
+    styleLabel (partLab, "Track", "The track whose name and instrument are below (Multi Track makes one per channel).");
+    styleLabel (partNameLab, "Name", "The track's description, written before its staff (an instrument's name...).");
+    styleLabel (instrumentLab, "Instrument", "The track's General MIDI instrument (Save as MIDI...).");
+    styleLabel (tuneLab, "Autotune", "Yellow: the pitch measured under each note. Green: its correction. With the Move tool, drag on a green line to redraw it (Alt+drag a note moves its pitch).");
     styleLabel (noteLab, "Note", "The picked note's written pitch: type C4, F#3, Bb2...");
     styleLabel (startLab, "Start", "The picked note's start, in seconds.");
     styleLabel (lengthLab, "Length", "The picked note's length, in seconds.");
@@ -328,7 +381,8 @@ MusicSheetPanel::MusicSheetPanel (Application& appIn) : app (appIn)
     status.setFont (juce::Font (juce::FontOptions (12.0f)));
     for (auto* l : { &rangeLab, &hzLab, &fftLab, &notesLab, &thresholdLab, &dbLab, &minLenLab, &msLab, &roundLab,
                      &tempoLab, &bpmLab, &timeLab, &slashLab, &firstBarLab, &secLab, &transposeLab, &clefLab,
-                     &spellingLab, &noteLab, &startLab, &lengthLab, &noteInfo, &status })
+                     &spellingLab, &titleLab, &artistLab, &textLab, &partLab, &partNameLab, &instrumentLab, &tuneLab,
+                     &noteLab, &startLab, &lengthLab, &noteInfo, &status })
         addAndMakeVisible (l);
 
     struct E { juce::TextEditor* e; const char* id; const char* tip; };
@@ -340,6 +394,10 @@ MusicSheetPanel::MusicSheetPanel (Application& appIn) : app (appIn)
         { &bpmEd, "music-bpm", "Tempo in beats per minute." },
         { &beatsEd, "music-beats", "Beats per bar." },
         { &firstBarEd, "music-first-bar", "Start of bar 1, in seconds." },
+        { &titleEd, "music-title", "The sheet's title (empty: the file's name)." },
+        { &artistEd, "music-artist", "The artist (composer, performer...), written under the title at the right." },
+        { &textEd, "music-text", "Free text written under the title; Shift+Enter starts a new line." },
+        { &partNameEd, "music-part-name", "The track's description (an instrument's name...), written before its staff." },
         { &noteEd, "music-note", "The picked note's written pitch (C4, F#3, Bb2, or a MIDI number); also the pitch + Note adds." },
         { &startEd, "music-start", "The picked note's start (s)." },
         { &lengthEd, "music-length", "The picked note's length (s)." },
@@ -354,6 +412,8 @@ MusicSheetPanel::MusicSheetPanel (Application& appIn) : app (appIn)
         e.e->onFocusLost = [this] { commitEdits(); };
         addAndMakeVisible (e.e);
     }
+    textEd.setSelectAllWhenFocused (false);
+    textEd.setScrollbarsShown (true);
 
     auto setupCombo = [this] (juce::ComboBox& c, const char* id, const char* tip)
     {
@@ -383,6 +443,18 @@ MusicSheetPanel::MusicSheetPanel (Application& appIn) : app (appIn)
     spellingCmb.addItem ("Sharps", 1);
     spellingCmb.addItem ("Flats", 2);
     setupCombo (spellingCmb, "music-spelling", "Black keys written as sharps or as flats.");
+    setupCombo (partCmb, "music-part", "The track whose name and instrument are shown on the right.");
+    partCmb.onChange = [this]
+    {
+        if (loading_) return;
+        shownPart_ = std::max (0, partCmb.getSelectedId() - 1);
+        loading_ = true;
+        loadPartFields();
+        loading_ = false;
+    };
+    for (int i = 0; i < 128; ++i)
+        instrumentCmb.addItem (juce::String (i + 1) + " " + mu::instrumentName (i), i + 1);
+    setupCombo (instrumentCmb, "music-instrument", "The track's General MIDI instrument, used by Save as MIDI....");
 
     collapseBtn = std::make_unique<sc::ui::CollapseChevron>();
     collapseBtn->setComponentID ("music-collapse");
@@ -432,37 +504,58 @@ void MusicSheetPanel::layoutControls (juce::Rectangle<int>& r)
         x += w + gap;
     };
     auto label = [&] (juce::Label& l) { place (l, labelWidth (l)); };
+    auto combo = [&] (juce::ComboBox& c, int minW = 44) { place (c, comboWidth (c, minW)); };
     auto row = [&] { if (x > r.getX()) nextLine(); };
 
     place (*collapseBtn, 18);
     place (detectBtn, 62);
     place (addBtn, 56);
     place (deleteBtn, 56);
-    place (printBtn, 62);
-    place (pngBtn, 80);
+    place (autotuneBtn, 72);
+    place (viewBtn, 54);       // just before Export (the #227 review)
+    place (exportBtn, 62);
     row();
+    const bool tuning = app.autotuneShown();
+    for (auto* c : std::initializer_list<juce::Component*> { &tuneLab, &applyTuneBtn, &resetTuneBtn, &vibratoTgl, &cancelTuneBtn })
+        c->setVisible (tuning);
+    if (tuning)
+    {
+        label (tuneLab); place (applyTuneBtn, 56); place (resetTuneBtn, 84); place (vibratoTgl, 104);
+        place (cancelTuneBtn, 62);
+        row();
+    }
     std::vector<juce::Component*> settings { &rangeLab, &autoRangeTgl, &fMinEd, &fMaxEd, &hzLab, &fftLab, &fftCmb,
         &notesLab, &notesCmb, &thresholdLab, &thresholdEd, &dbLab, &minLenLab, &minLenEd, &msLab, &roundLab, &roundCmb,
-        &tempoLab, &bpmEd, &bpmLab, &timeLab, &beatsEd, &slashLab, &unitCmb, &firstBarLab, &firstBarEd, &secLab,
-        &estimateBtn, &doubleBtn, &halfBtn, &barAtPlayheadBtn, &clearBarsBtn, &transposeLab, &transposeCmb, &clefLab,
-        &clefCmb, &spellingLab, &spellingCmb, &trackTgl, &overlayTgl };
+        &multiTrackTgl, &tempoLab, &bpmEd, &bpmLab, &timeLab, &beatsEd, &slashLab, &unitCmb, &firstBarLab, &firstBarEd,
+        &secLab, &estimateBtn, &doubleBtn, &halfBtn, &barAtPlayheadBtn, &clearBarsBtn, &transposeLab, &transposeCmb,
+        &clefLab, &clefCmb, &spellingLab, &spellingCmb, &titleLab, &titleEd, &artistLab, &artistEd, &textLab, &textEd,
+        &partLab, &partCmb, &partNameLab, &partNameEd, &instrumentLab, &instrumentCmb };
     for (auto* c : settings) c->setVisible (! settingsCollapsed_);
     if (! settingsCollapsed_)
     {
         label (rangeLab); place (autoRangeTgl, 52); place (fMinEd, 50); place (fMaxEd, 50); label (hzLab);
-        label (fftLab); place (fftCmb, 76);
+        label (fftLab); combo (fftCmb);
         row();
-        label (notesLab); place (notesCmb, 92); label (thresholdLab); place (thresholdEd, 40); label (dbLab);
-        label (minLenLab); place (minLenEd, 40); label (msLab); label (roundLab); place (roundCmb, 60);
+        label (notesLab); combo (notesCmb); label (thresholdLab); place (thresholdEd, 40); label (dbLab);
+        label (minLenLab); place (minLenEd, 40); label (msLab); label (roundLab); combo (roundCmb);
+        place (multiTrackTgl, 96);
         row();
         label (tempoLab); place (bpmEd, 48); label (bpmLab); label (timeLab); place (beatsEd, 28); label (slashLab);
-        place (unitCmb, 48); label (firstBarLab); place (firstBarEd, 58); label (secLab);
+        combo (unitCmb); label (firstBarLab); place (firstBarEd, 58); label (secLab);
         row();
         place (estimateBtn, 66); place (doubleBtn, 30); place (halfBtn, 30); place (barAtPlayheadBtn, 136);
         place (clearBarsBtn, 100);
         row();
-        label (transposeLab); place (transposeCmb, 56); label (clefLab); place (clefCmb, 96); label (spellingLab);
-        place (spellingCmb, 72); place (trackTgl, 62); place (overlayTgl, 104);
+        label (transposeLab); combo (transposeCmb); label (clefLab); combo (clefCmb); label (spellingLab);
+        combo (spellingCmb);
+        row();
+        const int fieldW = std::max (90, (r.getWidth() - labelWidth (titleLab) - labelWidth (artistLab) - 4 * gap) / 2);
+        label (titleLab); place (titleEd, fieldW); label (artistLab); place (artistEd, fieldW);
+        row();
+        label (textLab); place (textEd, std::max (120, r.getRight() - x));
+        row();
+        label (partLab); place (partCmb, std::max (comboWidth (partCmb), 110)); label (partNameLab);
+        place (partNameEd, 120); label (instrumentLab); place (instrumentCmb, 200);
         row();
     }
     label (noteLab); place (noteEd, 46); label (startLab); place (startEd, 64); label (lengthLab); place (lengthEd, 56);
@@ -505,11 +598,17 @@ void MusicSheetPanel::refresh()
     loadNoteFields();
     loading_ = false;
     const bool have = sheetModel() != nullptr && app.audioEngine().isFileLoaded();
-    for (auto* b : { &detectBtn, &addBtn, &printBtn, &pngBtn, &estimateBtn, &doubleBtn, &halfBtn, &barAtPlayheadBtn,
-                     &clearBarsBtn })
+    for (auto* b : { &detectBtn, &addBtn, &exportBtn, &estimateBtn, &doubleBtn, &halfBtn, &barAtPlayheadBtn,
+                     &clearBarsBtn, &autotuneBtn })
         b->setEnabled (have && ! running_);
     deleteBtn.setEnabled (have && selectedNote() != nullptr);
-    if (sheet_ != nullptr && viewport.getWidth() > 0)
+    // The Autotune row comes and goes with the lines.
+    const bool tuning = app.autotuneShown();
+    autotuneBtn.setToggleState (tuning, juce::dontSendNotification);
+    vibratoTgl.setToggleState (app.autotune.keepVibrato, juce::dontSendNotification);
+    if (tuning != applyTuneBtn.isVisible() && getWidth() > 0)
+        resized();
+    else if (sheet_ != nullptr && viewport.getWidth() > 0)
         sheet_->rebuild (viewport.getWidth() - viewport.getScrollBarThickness());
 }
 
@@ -558,8 +657,44 @@ void MusicSheetPanel::loadControls()
     clefCmb.setSelectedId (d.clef == mu::Clef::treble ? 2 : d.clef == mu::Clef::bass ? 3 : d.clef == mu::Clef::grand ? 4 : 1,
                            juce::dontSendNotification);
     spellingCmb.setSelectedId (d.spelling == mu::Spelling::flats ? 2 : 1, juce::dontSendNotification);
-    trackTgl.setToggleState (d.showTrack, juce::dontSendNotification);
-    overlayTgl.setToggleState (d.showOverlay, juce::dontSendNotification);
+    multiTrackTgl.setToggleState (a.multiTrack, juce::dontSendNotification);
+
+    const auto* doc = app.doc();
+    titleEd.setTextToShowWhenEmpty (doc != nullptr ? doc->name.upToLastOccurrenceOf (".", false, false) : juce::String(),
+                                    kDim);
+    setText (titleEd, sh.info.title);
+    setText (artistEd, sh.info.artist);
+    setText (textEd, sh.info.text);
+    loadPartFields();
+}
+
+int MusicSheetPanel::shownPart() const
+{
+    const auto* s = sheetModel();
+    return s == nullptr ? 0 : std::clamp (shownPart_, 0, std::max (0, (int) s->parts.size() - 1));
+}
+
+void MusicSheetPanel::loadPartFields()
+{
+    const auto* s = sheetModel();
+    const mu::Sheet def;
+    const auto& sh = s != nullptr ? *s : def;
+    // The tracks: those with notes, and the one shown.
+    partCmb.clear (juce::dontSendNotification);
+    for (int p = 0; p < (int) sh.parts.size(); ++p)
+    {
+        juce::String t = "Track " + juce::String (p + 1);
+        if (sh.parts[(size_t) p].channel >= 0) t << " (Ch " << (sh.parts[(size_t) p].channel + 1) << ")";
+        partCmb.addItem (t, p + 1);
+    }
+    const int part = shownPart();
+    partCmb.setSelectedId (part + 1, juce::dontSendNotification);
+    partCmb.setEnabled (sh.parts.size() > 1);
+    const auto& pt = sh.parts[(size_t) std::clamp (part, 0, (int) sh.parts.size() - 1)];
+    if (! partNameEd.hasKeyboardFocus (true) && partNameEd.getText() != pt.name) partNameEd.setText (pt.name, false);
+    partNameEd.setTextToShowWhenEmpty (sh.parts.size() > 1 ? "Track " + juce::String (part + 1) : juce::String ("(none)"),
+                                       kDim);
+    instrumentCmb.setSelectedId (std::clamp (pt.program, 0, 127) + 1, juce::dontSendNotification);
 }
 
 void MusicSheetPanel::loadNoteFields()
@@ -599,9 +734,9 @@ void MusicSheetPanel::settingsChanged()
 {
     auto* s = sheetModel();
     if (loading_ || s == nullptr) return;
-    const bool trackBefore = s->display.showTrack;
     auto& a = s->analysis;
     a.autoRange = autoRangeTgl.getToggleState();
+    a.multiTrack = multiTrackTgl.getToggleState();
     a.fftSize = kFftSizes[std::clamp (fftCmb.getSelectedId() - 1, 0, (int) std::size (kFftSizes) - 1)];
     a.maxNotes = std::clamp (notesCmb.getSelectedId(), 1, 8);
     a.roundTo = kRoundValues[std::clamp (roundCmb.getSelectedId() - 1, 0, (int) std::size (kRoundValues) - 1)];
@@ -611,10 +746,13 @@ void MusicSheetPanel::settingsChanged()
     const int c = clefCmb.getSelectedId();
     d.clef = c == 2 ? mu::Clef::treble : c == 3 ? mu::Clef::bass : c == 4 ? mu::Clef::grand : mu::Clef::automatic;
     d.spelling = spellingCmb.getSelectedId() == 2 ? mu::Spelling::flats : mu::Spelling::sharps;
-    d.showTrack = trackTgl.getToggleState();
-    d.showOverlay = overlayTgl.getToggleState();
+    if (instrumentCmb.getSelectedId() > 0)
+    {
+        s->ensureParts (shownPart() + 1);
+        s->parts[(size_t) shownPart()].program = instrumentCmb.getSelectedId() - 1;
+    }
+    app.rememberMusicSettings();   // the next files start with them (the #227 review)
     changed();
-    if (trackBefore != d.showTrack && onTrackToggled) onTrackToggled();
 }
 
 void MusicSheetPanel::commitEdits()
@@ -631,6 +769,17 @@ void MusicSheetPanel::commitEdits()
     }
     if (parseDouble (thresholdEd.getText(), v) && v != a.thresholdDb) { a.thresholdDb = std::clamp (v, -140.0, 0.0); any = true; }
     if (parseDouble (minLenEd.getText(), v) && v >= 0.0 && v != a.minNoteMs) { a.minNoteMs = std::min (v, 10000.0); any = true; }
+    if (any) app.rememberMusicSettings();
+    // The sheet's texts and the shown track's name.
+    auto& info = s->info;
+    if (titleEd.getText().trim() != info.title) { info.title = titleEd.getText().trim(); any = true; }
+    if (artistEd.getText().trim() != info.artist) { info.artist = artistEd.getText().trim(); any = true; }
+    if (textEd.getText().trimEnd() != info.text) { info.text = textEd.getText().trimEnd(); any = true; }
+    {
+        s->ensureParts (shownPart() + 1);
+        auto& pt = s->parts[(size_t) shownPart()];
+        if (partNameEd.getText().trim() != pt.name) { pt.name = partNameEd.getText().trim(); any = true; }
+    }
     auto& t = s->tempo;
     if (parseDouble (bpmEd.getText(), v) && v >= 1.0 && v <= 1000.0 && std::abs (v - t.bpm) > 1e-9) { t.bpm = v; any = true; }
     if (parseDouble (beatsEd.getText(), v) && v >= 1.0 && v <= 32.0 && (int) v != t.beatsPerBar) { t.beatsPerBar = (int) v; any = true; }
@@ -709,7 +858,7 @@ void MusicSheetPanel::detect()
     }
     const auto band = app.musicDetectionBand();
     const auto analysis = d->musicSheet.analysis;
-    const auto src = app.musicSource (*d);
+    const auto sources = app.musicSources (*d);
     const int docId = d->id;
     running_ = true;
     refresh();
@@ -717,12 +866,13 @@ void MusicSheetPanel::detect()
     auto* prog = new sc::WorkProgressDialog ("Music Sheet", "Finding the notes...", true, nullptr);
     prog->setProgress (0.0);
     prog->beginModal();
-    std::thread ([this, guard = alive_, prog, src, band, span, analysis, docId]
+    std::thread ([this, guard = alive_, prog, sources, band, span, analysis, docId]
     {
         std::vector<mu::Note> found;
         juce::String err;
         auto last = std::make_shared<std::atomic<int>> (-1);
-        const bool ok = mu::detect (src, span.getStart(), span.getEnd(), band.first, band.second, analysis, found, &err,
+        const bool ok = mu::detectTracks (sources, span.getStart(), span.getEnd(), band.first, band.second, analysis,
+                                          found, &err,
                                     [prog, last] (double f)
                                     {
                                         const int pct = (int) (f * 1000.0);
@@ -730,7 +880,7 @@ void MusicSheetPanel::detect()
                                             juce::MessageManager::callAsync ([prog, f] { prog->setProgress (f); });
                                         return ! prog->cancelled.load();
                                     });
-        juce::MessageManager::callAsync ([this, guard, prog, ok, err, found, span, band, docId]() mutable
+        juce::MessageManager::callAsync ([this, guard, prog, ok, err, found, span, band, docId, sources]() mutable
         {
             delete prog;
             if (! guard->load()) return;
@@ -746,7 +896,9 @@ void MusicSheetPanel::detect()
                 return;
             }
             const int count = (int) found.size();
+            app.applyDetectedTracks (*target, sources);
             target->musicSheet.replaceRange (span.getStart(), span.getEnd() + 1e-9, std::move (found));
+            if (target == app.doc()) app.stopAutotune();
             target->metaDirty = true;
             if (target == app.doc()) app.musicSelectedNote = 0;
             app.musicSheetChanged();
@@ -825,7 +977,7 @@ double MusicSheetPanel::gridSeconds (double at) const
     return map.timeOfQuarter (q + mu::gridQuarters (s->analysis.roundTo)) - map.timeOfQuarter (q);
 }
 
-int MusicSheetPanel::addNoteAt (double seconds, int writtenMidi)
+int MusicSheetPanel::addNoteAt (double seconds, int writtenMidi, int part)
 {
     auto* s = sheetModel();
     if (s == nullptr) return 0;
@@ -839,6 +991,8 @@ int MusicSheetPanel::addNoteAt (double seconds, int writtenMidi)
     n.midi = std::clamp (writtenMidi - s->display.transpose, 0, 127);
     n.hz = 0.0;
     n.levelDb = 0.0f;
+    n.part = std::clamp (part, 0, 63);
+    s->ensureParts (n.part + 1);
     const int id = s->add (n);
     app.musicSelectedNote = id;
     app.musicSelectedBar = INT_MIN;
@@ -855,7 +1009,9 @@ void MusicSheetPanel::addNoteAtPlayhead()
     if (const auto* n = selectedNote()) written = std::clamp (n->midi + s->display.transpose, 0, 127);
     int typed = 0;
     if (mu::parseNoteName (noteEd.getText(), typed)) written = typed;
-    addNoteAt (app.playhead, written);
+    // On the picked note's track, else the one the Track field shows.
+    const int part = selectedNote() != nullptr ? selectedNote()->part : shownPart();
+    addNoteAt (app.playhead, written, part);
 }
 
 void MusicSheetPanel::deleteSelectedNote()
@@ -911,6 +1067,8 @@ void MusicSheetPanel::resizeSelectedNote (int steps)
 
 juce::String MusicSheetPanel::pageTitle() const
 {
+    const auto* s = sheetModel();
+    if (s != nullptr && s->info.title.trim().isNotEmpty()) return s->info.title.trim();
     const auto* d = app.doc();
     return d != nullptr ? d->name.upToLastOccurrenceOf (".", false, false) : juce::String();
 }
@@ -927,6 +1085,18 @@ juce::String MusicSheetPanel::pageSubtitle() const
     return t;
 }
 
+md::Header MusicSheetPanel::pageHeader() const
+{
+    md::Header h;
+    const auto* s = sheetModel();
+    if (s == nullptr) return h;
+    h.title = pageTitle();
+    h.subtitle = pageSubtitle();
+    h.artist = s->info.artist.trim();
+    h.text = s->info.text;
+    return h;
+}
+
 bool MusicSheetPanel::savePng (const juce::File& target, juce::String* err)
 {
     const auto* s = sheetModel();
@@ -935,7 +1105,7 @@ bool MusicSheetPanel::savePng (const juce::File& target, juce::String* err)
         if (err != nullptr) *err = "Open a file first.";
         return false;
     }
-    const auto img = md::renderImage (mu::buildScore (*s), 1600, pageTitle(), pageSubtitle());
+    const auto img = md::renderImage (mu::buildParts (*s), 1600, pageHeader());
     target.deleteFile();
     juce::FileOutputStream os (target);
     juce::PNGImageFormat png;
@@ -947,6 +1117,28 @@ bool MusicSheetPanel::savePng (const juce::File& target, juce::String* err)
     return true;
 }
 
+namespace
+{
+    /** Asks where to save, next to the file (or in Documents), then runs `save`. */
+    void saveWithDialog (MusicSheetPanel& panel, std::unique_ptr<juce::FileChooser>& chooser, const juce::String& title,
+                         const juce::File& start, const juce::String& ext,
+                         std::function<void (MusicSheetPanel&, const juce::File&)> save)
+    {
+        chooser = std::make_unique<juce::FileChooser> (title, start, "*." + ext, sc::files::useNativeDialogs());
+        juce::Component::SafePointer<MusicSheetPanel> safe (&panel);
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
+                                  | juce::FileBrowserComponent::warnAboutOverwriting,
+                              [safe, ext, save] (const juce::FileChooser& fc)
+                              {
+                                  if (! safe) return;
+                                  auto f = fc.getResult();
+                                  if (f == juce::File()) return;
+                                  if (! f.hasFileExtension (ext)) f = f.withFileExtension (ext);
+                                  save (*safe, f);
+                              });
+    }
+}
+
 void MusicSheetPanel::savePngWithDialog()
 {
     if (sheetModel() == nullptr) return;
@@ -954,20 +1146,45 @@ void MusicSheetPanel::savePngWithDialog()
     const auto start = d != nullptr && d->file.existsAsFile()
                            ? d->file.getSiblingFile (pageTitle() + " - sheet.png")
                            : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("sheet.png");
-    chooser_ = std::make_unique<juce::FileChooser> ("Save the Sheet as PNG", start, "*.png", sc::files::useNativeDialogs());
-    juce::Component::SafePointer<MusicSheetPanel> safe (this);
-    chooser_->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
-                               | juce::FileBrowserComponent::warnAboutOverwriting,
-                           [safe] (const juce::FileChooser& fc)
-                           {
-                               if (! safe) return;
-                               auto f = fc.getResult();
-                               if (f == juce::File()) return;
-                               if (! f.hasFileExtension ("png")) f = f.withFileExtension ("png");
-                               juce::String err;
-                               if (safe->savePng (f, &err)) safe->showStatus ("Saved " + f.getFileName() + ".");
-                               else safe->showStatus (err, true);
-                           });
+    saveWithDialog (*this, chooser_, "Save the Sheet as PNG", start, "png", [] (MusicSheetPanel& p, const juce::File& f)
+    {
+        juce::String err;
+        if (p.savePng (f, &err)) p.showStatus ("Saved " + f.getFileName() + ".");
+        else p.showStatus (err, true);
+    });
+}
+
+bool MusicSheetPanel::saveMidi (const juce::File& target, juce::String* err)
+{
+    const auto* s = sheetModel();
+    if (s == nullptr)
+    {
+        if (err != nullptr) *err = "Open a file first.";
+        return false;
+    }
+    if (s->notes.empty())
+    {
+        if (err != nullptr) *err = "No notes to save: Detect first.";
+        return false;
+    }
+    auto sheet = *s;
+    if (sheet.info.title.trim().isEmpty()) sheet.info.title = pageTitle();
+    return mu::writeMidi (sheet, target, err);
+}
+
+void MusicSheetPanel::saveMidiWithDialog()
+{
+    if (sheetModel() == nullptr) return;
+    const auto* d = app.doc();
+    const auto start = d != nullptr && d->file.existsAsFile()
+                           ? d->file.getSiblingFile (pageTitle() + ".mid")
+                           : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("sheet.mid");
+    saveWithDialog (*this, chooser_, "Save the Sheet as MIDI", start, "mid", [] (MusicSheetPanel& p, const juce::File& f)
+    {
+        juce::String err;
+        if (p.saveMidi (f, &err)) p.showStatus ("Saved " + f.getFileName() + ".");
+        else p.showStatus (err, true);
+    });
 }
 
 std::vector<juce::Image> MusicSheetPanel::printPages() const
@@ -975,7 +1192,7 @@ std::vector<juce::Image> MusicSheetPanel::printPages() const
     const auto* s = sheetModel();
     if (s == nullptr) return {};
     // A4 at 150 dpi; the print dialog fits each page to the paper chosen.
-    return md::renderPages (mu::buildScore (*s), 1240, 1754, pageTitle(), pageSubtitle());
+    return md::renderPages (mu::buildParts (*s), 1240, 1754, pageHeader());
 }
 
 void MusicSheetPanel::print()
@@ -988,4 +1205,119 @@ void MusicSheetPanel::print()
                                       : "Sent " + juce::String ((int) pages.size()) + " pages to the printer.");
     else
         showStatus (err, true);
+}
+
+// ------------------------------------------------- View, Export, Autotune ---
+
+juce::PopupMenu MusicSheetPanel::viewMenu()
+{
+    const auto v = app.musicView;
+    juce::PopupMenu m;
+    m.addItem (ViewTrack, "Dedicated Track", true, v.track);
+    m.addItem (ViewOverlay, "Spectrogram", true, v.overlay);
+    m.addSeparator();
+    juce::PopupMenu panelTheme, trackTheme;
+    panelTheme.addItem (ViewPanelDark, "Dark", true, v.panelDark);
+    panelTheme.addItem (ViewPanelLight, "Light", true, ! v.panelDark);
+    trackTheme.addItem (ViewTrackDark, "Dark", true, v.trackDark);
+    trackTheme.addItem (ViewTrackLight, "Light", true, ! v.trackDark);
+    m.addSubMenu ("Panel Theme", panelTheme);
+    m.addSubMenu ("Dedicated Track Theme", trackTheme);
+    m.addSeparator();
+    m.addItem (ViewReset, "Reset Settings");
+    return m;
+}
+
+juce::PopupMenu MusicSheetPanel::exportMenu()
+{
+    const bool have = sheetModel() != nullptr && app.audioEngine().isFileLoaded();
+    const bool notes = have && ! sheetModel()->notes.empty();
+    juce::PopupMenu m;
+    m.addItem (ExportPrint, "Print...", have);
+    m.addItem (ExportPng, "Save as PNG...", have);
+    m.addItem (ExportMidi, "Save as MIDI...", notes);
+    return m;
+}
+
+void MusicSheetPanel::runMenuItem (int id)
+{
+    auto v = app.musicView;
+    const auto before = v;
+    switch (id)
+    {
+        case ViewTrack:      v.track = ! v.track; break;
+        case ViewOverlay:    v.overlay = ! v.overlay; break;
+        case ViewPanelDark:  v.panelDark = true; break;
+        case ViewPanelLight: v.panelDark = false; break;
+        case ViewTrackDark:  v.trackDark = true; break;
+        case ViewTrackLight: v.trackDark = false; break;
+        case ViewReset:
+            app.resetMusicSettings();
+            loading_ = true;
+            loadControls();
+            loading_ = false;
+            if (onTrackToggled) onTrackToggled();
+            changed();
+            showStatus ("Settings reset.");
+            return;
+        case ExportPrint:    print(); return;
+        case ExportPng:      savePngWithDialog(); return;
+        case ExportMidi:     saveMidiWithDialog(); return;
+        default:             return;
+    }
+    if (v == before) return;
+    app.setMusicView (v);
+    if ((v.track != before.track || v.trackDark != before.trackDark) && onTrackToggled) onTrackToggled();
+    refresh();
+}
+
+bool MusicSheetPanel::startAutotune()
+{
+    commitEdits();
+    juce::String err;
+    if (! app.startAutotune (&err))
+    {
+        showStatus (err, true);
+        refresh();
+        return false;
+    }
+    if (! app.musicView.overlay)
+    {
+        // The lines are drawn on the spectrogram: show it.
+        auto v = app.musicView;
+        v.overlay = true;
+        app.setMusicView (v);
+    }
+    const int n = (int) app.autotune.lines.size();
+    showStatus (juce::String (n) + (n == 1 ? " note" : " notes")
+                + " measured: yellow, the pitch heard; green, the correction. Drag a green line with the Move tool to redraw it, then Apply.");
+    refresh();
+    return true;
+}
+
+void MusicSheetPanel::applyAutotune()
+{
+    if (! app.autotuneShown()) return;
+    const int n = (int) app.autotune.lines.size();
+    if (app.onApplyAutotune)
+        app.onApplyAutotune();
+    else
+    {
+        std::string err;
+        if (! app.applyAutotune (&err))
+        {
+            showStatus (juce::String (err), true);
+            return;
+        }
+    }
+    if (! app.autotuneShown())
+        showStatus ("Autotune applied to " + juce::String (n) + (n == 1 ? " note." : " notes."));
+    refresh();
+}
+
+void MusicSheetPanel::cancelAutotune()
+{
+    app.stopAutotune();
+    showStatus ("Autotune lines hidden.");
+    refresh();
 }

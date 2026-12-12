@@ -348,6 +348,14 @@ python3 tools/acpp_e2e.py --exe <exe> [--backend metal]          # real audio.cp
   `musicSheetChanged`, `onMusicSheetChanged`, `musicOverlayShown`); printing `include/PrintImages.h` (Cocoa
   `src/PrintImages_mac.mm`, GDI `src/PrintImages_win.cpp`, `lp` on Linux). Behaviour: `docs/music-sheet.md`; tests
   `tests/regression/music_225.inc` (`SC_MUSIC225_SNAPSHOT=<folder>` writes pictures).
+  The #227 review: the View menu's choices are `Application::musicView` (settings key `music_view`; the track and the
+  overlay are no longer per file), the analysis / display settings are remembered for files without a sheet
+  (`rememberMusicSettings` / `seedMusicSheet`, key `music_settings`); Multi Track gives `Sheet::parts` (a `Part` per
+  channel, `Note::part`, `buildParts`, several staves a line in `layoutPage`, `drawTracks`, `noteInRow`); `Sheet::info`
+  (title, artist, text) and `draw::Header`; Save as MIDI is `sc::music::toMidi`; the notes are dragged with Move on the
+  spectrogram (`SpectralView::musicEditAt`); the Autotune's DSP is `include/PitchCorrect.h` (`sc::pitchfix`: YIN-like
+  `measure`, PSOLA `correct`), its state `Application::autotune`. Tests `tests/regression/music_227.inc`
+  (`SC_MUSIC227_SNAPSHOT=<folder>`).
 - Reverberation (EDT, T20, T30, clarity per band from a recorded sweep or impulse; the strongest reflections): the maths is the headless
   `include/RoomAcoustics.h` + `src/RoomAcoustics.cpp` (`sc::room`: `makeSweep`, `fromSweep`, `fromImpulse`, `analyse`, `findReflections`),
   compiled by the desktop and the mobile app; the desktop window is `include/ReverbWindow.h` (Effects > Reverberation

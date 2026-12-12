@@ -20,13 +20,17 @@ MusicTrackView::MusicTrackView (Application& appIn) : app (appIn)
 void MusicTrackView::refresh()
 {
     const auto* s = app.doc() != nullptr ? &app.doc()->musicSheet : nullptr;
-    score_ = s != nullptr ? sc::music::buildScore (*s) : sc::music::Score();
+    parts_ = s != nullptr ? sc::music::buildParts (*s) : std::vector<sc::music::Score> { sc::music::Score() };
+    if (parts_.empty()) parts_.emplace_back();
     repaint();
 }
 
 int MusicTrackView::preferredHeight() const
 {
-    return score_.grand ? 170 : 96;
+    if (parts_.size() == 1) return parts_.front().grand ? 170 : 96;
+    int h = 0;
+    for (const auto& p : parts_) h += p.grand ? 150 : 80;
+    return h;
 }
 
 juce::Rectangle<int> MusicTrackView::plotRect() const
@@ -83,11 +87,11 @@ void MusicTrackView::drawInto (juce::Graphics& g)
 {
     const auto* d = app.doc();
     const auto pr = plotRect();
-    auto st = md::Style::track();
+    auto st = md::Style::theme (app.musicView.trackDark);
     st.selectedNote = app.musicSelectedNote;
     st.selectedBar = app.musicSelectedBar;
     const sc::music::BarMap map (d != nullptr ? d->musicSheet.tempo : sc::music::Tempo());
-    md::drawTrack (g, score_, map, pr.toFloat(), [this] (double t) { return xOfTime (t); }, t0, t1, st, &hits_);
+    md::drawTracks (g, parts_, map, pr.toFloat(), [this] (double t) { return xOfTime (t); }, t0, t1, st, &hits_);
 }
 
 void MusicTrackView::layoutHits()
@@ -100,7 +104,8 @@ void MusicTrackView::layoutHits()
 
 void MusicTrackView::paint (juce::Graphics& g)
 {
-    g.fillAll (juce::Colour::fromRGB (30, 30, 30));
+    const bool dark = app.musicView.trackDark;
+    g.fillAll (md::Style::theme (dark).background);
     const auto* d = app.doc();
     if (d == nullptr || ! app.audioEngine().isFileLoaded()) return;
     const auto pr = plotRect();
@@ -121,19 +126,32 @@ void MusicTrackView::paint (juce::Graphics& g)
     // The axis strip holds the clef(s), on the staff lines.
     const int axisW = app.axisStripWidth();
     const juce::Rectangle<int> strip (app.settings.trackAxisOnRight ? getWidth() - axisW : 0, 0, axisW, getHeight());
-    g.setColour (juce::Colour::fromRGB (32, 32, 36));
+    g.setColour (dark ? juce::Colour::fromRGB (32, 32, 36) : juce::Colour::fromRGB (238, 238, 240));
     g.fillRect (strip);
-    const auto geo = md::trackGeom (score_, pr.toFloat());
-    const auto st = md::Style::track();
-    g.setColour (st.ink.withAlpha (0.5f));
-    for (int s = 0; s < geo.staves(); ++s)
-        for (int l = 0; l < 5; ++l)
+    const auto st = md::Style::theme (dark);
+    const auto areas = md::trackAreas (parts_, pr.toFloat());
+    for (size_t p = 0; p < parts_.size() && p < areas.size(); ++p)
+    {
+        const auto geo = md::trackGeom (parts_[p], areas[p]);
+        g.setColour (st.ink.withAlpha (0.5f));
+        for (int s = 0; s < geo.staves(); ++s)
+            for (int l = 0; l < 5; ++l)
+            {
+                const float y = geo.topOf (s) + (float) l * geo.sp;
+                g.drawLine ((float) strip.getX() + 2.0f, y, (float) strip.getRight() - 2.0f, y, 1.0f);
+            }
+        for (int s = 0; s < geo.staves(); ++s)
+            md::drawClef (g, geo.clefOf (s), (float) strip.getCentreX() - 1.6f * geo.sp, geo, s, st.ink);
+        // The track's name, small, at the top of the strip (Multi Track).
+        if (parts_.size() > 1 && parts_[p].label.isNotEmpty())
         {
-            const float y = geo.topOf (s) + (float) l * geo.sp;
-            g.drawLine ((float) strip.getX() + 2.0f, y, (float) strip.getRight() - 2.0f, y, 1.0f);
+            g.setColour (st.faint);
+            g.setFont (10.0f);
+            g.drawText (parts_[p].label, juce::Rectangle<float> ((float) strip.getX() + 2.0f, areas[p].getY() + 1.0f,
+                                                                 (float) strip.getWidth() - 4.0f, 11.0f),
+                        juce::Justification::centredLeft, true);
         }
-    for (int s = 0; s < geo.staves(); ++s)
-        md::drawClef (g, geo.clefOf (s), (float) strip.getCentreX() - 1.6f * geo.sp, geo, s, st.ink);
+    }
     if (d->musicSheet.notes.empty())
     {
         g.setColour (st.faint);
